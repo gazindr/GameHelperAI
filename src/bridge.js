@@ -53,7 +53,7 @@ class Bridge {
   constructor(cfg, save, handlers) {
     this.cfg = cfg;
     this.save = save;
-    this.h = handlers; // { tasks(profile): [...], result(body), claim(body): bool, seen() }
+    this.h = handlers; // { tasks(profile): [...], result(body), claim(body): bool, seen(), file(token): path|null }
     if (!cfg.bridgeKey) { cfg.bridgeKey = crypto.randomBytes(24).toString('hex'); save(); }
     this.lastSeenAt = 0;
     this.profiles = {}; // профиль Chrome → { lastSeenAt, version }
@@ -106,6 +106,17 @@ class Bridge {
     }
 
     if (req.method === 'GET' && req.url === '/ext/tasks') return send(200, { tasks: this.h.tasks(profile), ext: { version: this.diskVersion() } });
+    // архив билда для загрузки на площадку из Chrome: только по одноразовому токену задачи
+    const fm = req.method === 'GET' && req.url.match(/^\/ext\/file\/([0-9a-f]{32})$/);
+    if (fm) {
+      const file = this.h.file ? this.h.file(fm[1]) : null;
+      let size = 0;
+      try { size = file ? fs.statSync(file).size : 0; } catch {}
+      if (!size) return send(404, { error: 'not found' });
+      res.writeHead(200, { 'content-type': 'application/zip', 'content-length': size, 'cache-control': 'no-store' });
+      fs.createReadStream(file).on('error', () => res.destroy()).pipe(res);
+      return;
+    }
     if (req.method === 'POST' && (req.url === '/ext/result' || req.url === '/ext/claim')) {
       let body = '';
       req.on('data', c => { body += c; if (body.length > 4 * 1024 * 1024) req.destroy(); });

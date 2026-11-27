@@ -386,7 +386,7 @@ function handleHook(input) {
 
 function parseArgs(argv) {
   const opts = {}; const rest = [];
-  const keys = { '--session': 'session', '--cwd': 'cwd', '--answer': 'answer', '--upload': 'upload', '--build': 'build', '--game': 'game', '--wait': 'wait', '--account': 'account', '--target': 'target' };
+  const keys = { '--session': 'session', '--cwd': 'cwd', '--answer': 'answer', '--upload': 'upload', '--build': 'build', '--game': 'game', '--wait': 'wait', '--account': 'account', '--target': 'target', '--title': 'title', '--note': 'note' };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--dry-run') opts.dryRun = true; // флаг без значения
     else if (keys[argv[i]]) opts[keys[argv[i]]] = argv[++i];
@@ -449,9 +449,10 @@ function cmdSet(argv) {
 
 // ───────────────────────── upload mode ─────────────────────────
 // Автозагрузка билда в черновик площадки — её делает программа GameHelperAI под своим входом.
-//   node cgh.js upload <yandex|crazygames|poki|playgama|mcplay> "<архив или папка билда>" [--game <id или ссылка>] [--account <имя>] [--target ab|draft] [--dry-run] [--wait <сек>]
+//   node cgh.js upload <yandex|crazygames|poki|playgama|mcplay> "<архив или папка билда>" [--game <id или ссылка>] [--account <имя>] [--target ab|draft] [--title "<название A/B-теста>"] [--note "<что изменилось>"] [--dry-run] [--wait <сек>]
 // --dry-run: только проверить вход, игру и архив — на площадку ничего не уходит.
 // Яндекс Игры: --target обязателен — куда грузить (A/B-тест билдов или черновик), спроси пользователя.
+//   Для A/B-теста --title и --note — название заявки и «что изменилось» (их видит модератор).
 // Если на площадке несколько аккаунтов, берётся тот, к которому в «Площадках» привязан проект.
 // Печатает результат и завершается с кодом 0 (загружено) или 1 (не вышло — загрузить вручную).
 const UPLOADS_DIR = path.join(ROOT, 'uploads');
@@ -480,6 +481,8 @@ function cmdUpload(argv) {
     platform: String(platform).toLowerCase(), build: buildPath, game: opts.game || '',
     account: opts.account || '', // какой аккаунт площадки; без него — тот, к которому привязан проект
     target, // Яндекс: ab — в A/B-тест билдов, draft — в черновик
+    title: opts.title ? String(opts.title).slice(0, 100) : '', // Яндекс, A/B-тест: название заявки
+    note: opts.note ? String(opts.note).slice(0, 1000) : '',   // Яндекс, A/B-тест: что изменилось
     dryRun: !!opts.dryRun, // только проверить вход, игру и билд, ничего не загружать
     session: rec.id, cwd: opts.cwd || process.cwd(),
     // проект билда: явный --cwd важнее проекта сессии

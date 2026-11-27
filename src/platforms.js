@@ -75,6 +75,7 @@ class Platforms {
     this.chromeQueue = new Map(); // taskId → {type, ...}
     this.waiters = new Map();     // taskId → resolve
     this.claims = new Map();      // nonce → { profile, at } — привязка моста к профилю Chrome
+    this.sharedFiles = new Map(); // token → путь к архиву, который мост скачивает для загрузки из Chrome
     this.jobsBusy = false;
     this.seq = 0;
     for (const d of DEFAULTS) this.raw(d.id); // старые настройки (один вход на площадку) → аккаунт «Основной»
@@ -407,9 +408,25 @@ class Platforms {
     }
   }
 
+  /** Файл билда для расширения-моста (загрузка из Chrome): одноразовый токен, пока идёт задача. */
+  shareFile(file) {
+    const token = crypto.randomBytes(16).toString('hex');
+    this.sharedFiles.set(token, file);
+    return token;
+  }
+
+  unshareFile(token) { this.sharedFiles.delete(token); }
+
+  /** Для моста: путь к файлу по токену. */
+  chromeFile(token) { return this.sharedFiles.get(String(token)) || null; }
+
   /** Для моста: задачи, которые ждут этот профиль Chrome (и общие, без профиля). */
   chromeTasks(profile) {
-    return [...this.chromeQueue.values()].filter(t => !t.profile || t.profile === profile);
+    // задачи с once (изменяющие запросы) отдаём один раз: если расширение перезапустится посреди
+    // запроса, задача не повторится, а закончится ошибкой по таймауту
+    const out = [...this.chromeQueue.values()].filter(t => !t.taken && (!t.profile || t.profile === profile));
+    out.forEach(t => { if (t.once) t.taken = true; });
+    return out;
   }
 
   applyChromeResult(body) {

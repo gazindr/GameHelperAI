@@ -1,8 +1,10 @@
 // GameHelperAI — мост в Chrome.
 // Раз в минуту спрашивает у программы (127.0.0.1), какие проверки пора сделать, выполняет их
-// под входом пользователя в Chrome и отправляет результат обратно. Ничего не меняет на сайтах:
-// читает /console/api/application/<id> и проверяет, есть ли вход в кабинет площадки
-// (открывает его в свёрнутом окне, смотрит, куда перенаправило, и закрывает).
+// под входом пользователя в Chrome и отправляет результат обратно. Сам по себе ничего не меняет
+// на сайтах: читает /console/api/application/<id> и проверяет, есть ли вход в кабинет площадки
+// (открывает его в свёрнутом окне, смотрит, куда перенаправило, и закрывает). Единственное
+// изменение — загрузка билда в консоль Яндекс Игр (черновик или A/B-тест), когда её поставил
+// пользователь через программу (задача yandex-api); на модерацию мост ничего не отправляет.
 importScripts('config.js'); // создаётся программой: self.CGH = { port, key }
 
 const base = () => `http://127.0.0.1:${self.CGH.port}`;
@@ -58,6 +60,68 @@ async function checkYandex(task) {
     }
   }
   return results;
+}
+
+// ───────── загрузка билда в консоль Яндекс Игр ─────────
+// Программа присылает по одному запросу к /console/api (что именно — решает рецепт
+// src/uploaders/yandex.js, он же отсекает всё, кроме загрузки архива). Здесь — только
+// повторная проверка адреса, CSRF-токен консоли и архив, который берём у программы.
+const YA_API = 'https://games.yandex.ru/console/api/';
+const YA_SAFE = [
+  /^GET applications\?[\w%=&:.-]*$/, /^GET application\/\d+$/, /^GET application-draft-sources-status\/\d+$/,
+  /^GET build-exp\/\d+$/, /^POST files\/sources\?size-limit-type=custom&size-limit=\d+$/,
+  /^PATCH application-draft\/\d+$/, /^POST build-exp\/\d+$/, /^PATCH build-exp\/\d+\/\d+$/,
+];
+let yaCsrf = '';
+
+async function yaToken(force) {
+  if (yaCsrf && !force) return yaCsrf;
+  const r = await fetch(YA_API + 'csrf-token', { credentials: 'include', cache: 'no-store' });
+  const j = await r.json().catch(() => null);
+  yaCsrf = j && typeof j.token === 'string' ? j.token : '';
+  return yaCsrf;
+}
+
+async function yandexApi(t) {
+  const line = `${t.method} ${t.path}`;
+  if (!YA_SAFE.some(re => re.test(line))) return { id: t.id, error: 'запрос не разрешён: ' + line };
+  if (t.json && typeof t.json === 'object' && 'status' in t.json) return { id: t.id, error: 'смена статуса не разрешена' };
+  try {
+    let blob = null;
+    if (t.file) {
+      const f = await fetch(`${base()}/ext/file/${encodeURIComponent(t.file.token)}`, { headers: { 'x-cgh-key': self.CGH.key } });
+      if (!f.ok) return { id: t.id, error: 'программа не отдала архив (HTTP ' + f.status + ')' };
+      blob = await f.blob();
+    }
+    for (let attempt = 0; ; attempt++) {
+      const headers = { accept: 'application/json' };
+      let body;
+      if (t.method !== 'GET') { const k = await yaToken(attempt > 0); if (k) headers['x-csrf-token'] = k; }
+      if (t.json !== undefined && t.json !== null) { headers['content-type'] = 'application/json'; body = JSON.stringify(t.json); }
+      if (blob) {
+        body = new FormData();
+        body.append('file', new File([blob], t.file.name || 'build.zip', { type: t.file.type || 'application/zip' }));
+        for (const [k, v] of t.form || []) body.append(k, v);
+      }
+      const r = await fetch(YA_API + t.path, {
+        method: t.method, headers, body, credentials: 'include', cache: 'no-store',
+        signal: AbortSignal.timeout(Math.min(Number(t.timeout) || 60000, 20 * 60 * 1000)),
+      });
+      const type = r.headers.get('content-type') || '';
+      const text = await r.text();
+      let json = null;
+      try { json = text ? JSON.parse(text) : null; } catch (e) {}
+      const csrfError = r.status === 403 && /EBADCSRFTOKEN/i.test(r.headers.get('x-console-csrf-error') || '');
+      if (csrfError && attempt === 0) continue;
+      return {
+        id: t.id, status: r.status, url: r.url, csrfError,
+        login: /passport\.yandex/.test(r.url) || (r.ok && !json && !type.includes('json')),
+        json, text: json ? '' : text.slice(0, 300),
+      };
+    }
+  } catch (e) {
+    return { id: t.id, error: String(e && e.message || e) };
+  }
 }
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -154,6 +218,8 @@ async function tick() {
         await app('/ext/result', await checkPlatform(t));
       } else if (t.type === 'pf-cookies') {
         await app('/ext/result', await exportCookies(t));
+      } else if (t.type === 'yandex-api') {
+        await app('/ext/result', await yandexApi(t));
       }
     }
   } catch (e) {

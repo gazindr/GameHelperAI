@@ -826,6 +826,7 @@ app.whenReady().then(async () => {
     tasks: profile => [...monitors.chromeTasks(), ...platforms.chromeTasks(profile)],
     result: body => { if (!platforms.applyChromeResult(body)) monitors.applyChromeResult(body); scheduleRefresh(); },
     claim: body => platforms.acceptClaim(body),
+    file: token => platforms.chromeFile(token),
     seen: () => { if (!bridgeWasConnected) { bridgeWasConnected = true; scheduleRefresh(); } },
   });
   bridge.start();
