@@ -16,6 +16,7 @@ const setup = require('./src/setup');
 const { Platforms } = require('./src/platforms');
 const { Runner, resumable } = require('./src/runner');
 const { Remote } = require('./src/remote');
+const { Wake } = require('./src/wake');
 
 /** Открыть адрес(а) именно в Chrome пользователя (а не в браузере по умолчанию), в нужном профиле. */
 function openInChrome(url, profile) {
@@ -61,6 +62,7 @@ let agents = []; // подключение к Claude Code / Codex / Cursor
 let platforms = null; // вход на площадки и автозагрузка билдов
 let runner = null;    // ходы агентов, запущенные программой (из окна или Telegram)
 let remote = null;    // задачи из Telegram
+let wake = null;      // голосовые команды с кодовым словом
 const toasts = [];
 
 const STATUS_LABEL = {
@@ -138,6 +140,7 @@ function publicState() {
     monitorConfigs: monitors ? monitors.publicConfigs() : [],
     aiEngines: monitors ? monitors.engines() : [], // для монитора «Спросить ИИ»: Claude Code / Codex
     runs: runner ? runner.publicState() : [],       // ходы, запущенные программой
+    wake: wake ? wake.publicState() : null,         // кодовое слово
   };
 }
 
@@ -353,8 +356,9 @@ function showWindow(focusKey) {
 const TOAST_W = 384, TOAST_H = 112, TOAST_GAP = 10, TOAST_MAX = 4;
 
 function notify(s) {
-  if (!cfg.notifications) return;
-  if (win && win.isVisible() && win.isFocused()) return; // и так всё видно
+  // force — ответ на голосовую команду: показываем всегда, даже если окно программы открыто
+  if (!cfg.notifications && !s.force) return;
+  if (!s.force && win && win.isVisible() && win.isFocused()) return; // и так всё видно
   const payload = {
     status: s.status,
     label: s.label || STATUS_LABEL[s.status],
@@ -396,6 +400,14 @@ function notify(s) {
     if (i >= 0) toasts.splice(i, 1);
     layoutToasts();
   });
+  return t;
+}
+
+/** Уведомление о голосовой команде: одно, следующее заменяет предыдущее («Слушаю» → «Распознаю» → «Взялся»). */
+let wakeToastWin = null;
+function wakeToast(status, label, text) {
+  if (wakeToastWin && !wakeToastWin.isDestroyed()) closeToast(wakeToastWin);
+  wakeToastWin = notify({ force: true, status, label, text, project: 'Голосовая команда', projectKey: null, monitorId: 'wake' });
 }
 
 /** Что откроет клик по уведомлению — подсказка при наведении. */
@@ -404,7 +416,7 @@ function toastHint(p) {
     const s = R.loadSession(p.sessionId);
     let link = null;
     try { link = s && openLink(s); } catch {}
-    if (link) return 'Открыть в ' + (AGENT_NAME[s.agent || 'claude'] || 'агенте');
+    if (link) return AGENT_NAME[s.agent] ? 'Открыть в ' + AGENT_NAME[s.agent] : 'Открыть сессию';
   }
   if (p.monitorId) {
     const m = cfg.monitors.find(x => x.id === p.monitorId);
@@ -545,6 +557,15 @@ ipcMain.handle('action', async (e, a) => {
         return { ok: true };
       } catch (e) { return { ok: false, error: e.message }; }
     }
+    case 'wake-enable':
+      return wake ? wake.setEnabled(a.value) : { ok: false };
+    case 'wake-word':
+      return wake ? wake.setWord(a.word) : { ok: false };
+    case 'wake-train':
+      return wake ? wake.train() : { ok: false };
+    case 'wake-forget':
+      if (wake) wake.forgetVariants();
+      return { ok: true };
     case 'run-stop':
       return { ok: !!(runner && runner.stop(a.id)) };
     case 'open-terminal': {
@@ -564,7 +585,7 @@ ipcMain.handle('action', async (e, a) => {
       // открыть эту сессию в её программе (Claude / Codex / Cursor)
       const s = R.loadSession(a.id);
       const link = s && openLink(s, true);
-      if (!link) return { ok: false, error: `Эта сессия не найдена в приложении ${AGENT_NAME[(s && s.agent) || 'claude'] || 'агента'}` };
+      if (!link) return { ok: false, error: 'Эта сессия не найдена в приложении ИИ' };
       await shell.openExternal(link);
       return { ok: true };
     }
@@ -581,7 +602,7 @@ ipcMain.handle('action', async (e, a) => {
       break;
     }
     case 'user-done': {
-      // пользователь сделал то, что просил Claude → снимаем оранжевый.
+      // пользователь сделал то, что просил ИИ → снимаем оранжевый.
       // tell: ещё и открыть сессию в Claude со словом «Сделал» в буфере обмена, чтобы Claude продолжил.
       const s = R.loadSession(a.id);
       if (!s || s.status !== 'needs') return { ok: false };
@@ -589,11 +610,11 @@ ipcMain.handle('action', async (e, a) => {
       let link = null;
       if (a.tell) {
         link = openLink(s, true);
-        if (!link) return { ok: false, error: `Эта сессия не найдена в приложении ${AGENT_NAME[s.agent || 'claude'] || 'агента'}` };
+        if (!link) return { ok: false, error: 'Эта сессия не найдена в приложении ИИ' };
         clipboard.writeText('Сделал');
       }
       R.setStatus(s, 'done', a.tell
-        ? `Сделал — «Сделал» в буфере: вставь в ${AGENT_NAME[s.agent || 'claude'] || 'чат'} (Ctrl+V, Enter)`
+        ? `Сделал — «Сделал» в буфере: вставь в ${AGENT_NAME[s.agent] || 'чат'} (Ctrl+V, Enter)`
         : (what ? `Сделал: ${what}` : 'Сделал'), 'user');
       R.saveSession(s);
       markSeen([s.id]);
@@ -743,7 +764,7 @@ ipcMain.handle('toast:voice', async (e, a) => {
 // ───────────────────────── lifecycle ─────────────────────────
 
 app.on('second-instance', () => showWindow());
-app.on('before-quit', () => { quitting = true; if (runner) runner.stopAll(); });
+app.on('before-quit', () => { quitting = true; if (runner) runner.stopAll(); if (wake) wake.stop(); });
 app.on('window-all-closed', e => { /* живём в трее */ });
 
 app.whenReady().then(async () => {
@@ -776,6 +797,13 @@ app.whenReady().then(async () => {
     onEvent: (type, run) => { if (remote) remote.onRunEvent(type, run).catch(e => console.error('remote', e)); },
   });
   remote = new Remote({ telegram, runner, projects: () => (model ? model.projects : []), loadSession: R.loadSession, summary: statusSummary });
+  wake = new Wake({
+    cfg, save: persist, onChange: pushState, toast: wakeToast,
+    sttKey: () => telegram.sttKey(),
+    sttProvider: () => telegram.remoteState().sttProvider,
+    hint: () => (model ? model.projects : []).slice(0, 30).map(p => p.name).join(', '),
+    runCommand: text => remote.voiceCommand(text),
+  });
   runImport();
   refresh();
 
@@ -788,6 +816,7 @@ app.whenReady().then(async () => {
   startWatching();
   monitors.start();
   telegram.start();
+  wake.boot();
   bridge = new Bridge(cfg, persist, {
     tasks: profile => [...monitors.chromeTasks(), ...platforms.chromeTasks(profile)],
     result: body => { if (!platforms.applyChromeResult(body)) monitors.applyChromeResult(body); scheduleRefresh(); },
@@ -879,6 +908,14 @@ async function takeScreenshot(file) {
     await win.webContents.executeJavaScript("if (state.telegram && state.telegram.prefs) { state.telegram.prefs.commands = true; tgHtml = ''; renderTelegram(); }");
     await new Promise(r => setTimeout(r, 700));
     fs.writeFileSync(file.replace(/\.png$/, '-telegram.png'), (await win.webContents.capturePage()).toPNG());
+  }
+  if (process.argv.includes('--voice')) {
+    // лист «Голосовые команды» в виде «слушаю» (подставное состояние, в конфиг не пишется)
+    await win.webContents.executeJavaScript("closeTelegram && closeTelegram(); document.getElementById('btn-voice').click()");
+    await new Promise(r => setTimeout(r, 900));
+    await win.webContents.executeJavaScript("state.wake = Object.assign({}, state.wake, { enabled: true, state: 'listening', word: 'ГеймХелпер', variants: ['гейм хелпер', 'гейм хелпа'], device: 'Микрофон (Realtek)', last: { text: 'в проекте SpaceRunner собери билд', ok: true, msg: 'SpaceRunner · Claude' } }); vHtml = ''; renderVoice();");
+    await new Promise(r => setTimeout(r, 500));
+    fs.writeFileSync(file.replace(/\.png$/, '-voice.png'), (await win.webContents.capturePage()).toPNG());
   }
   if (process.argv.includes('--toast')) {
     notifyForce();

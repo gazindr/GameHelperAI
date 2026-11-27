@@ -711,3 +711,18 @@ button { font: inherit; color: inherit; }
 .runbar-text span { display: block; font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .toggle small { display: block; font-size: 11px; color: var(--faint); margin-top: 1px; }
 .stt-ok { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 4px; font-size: 12.5px; color: #8fe3b6; }
+
+/* ───────── голосовые команды (кодовое слово) ───────── */
+.sheet-icon.voice-icon { background: linear-gradient(135deg, #8f7cf0, #5b8cff); }
+.wake-status { display: flex; align-items: center; gap: 8px; margin: 2px 4px 10px; font-size: 12.5px; color: var(--muted); }
+.wake-status.on { color: #8fe3b6; }
+.wake-status.bad { color: #ff9aa4; }
+.wake-pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--done); box-shadow: 0 0 8px var(--done); animation: wakepulse 1.6s ease-in-out infinite; flex: none; }
+@keyframes wakepulse { 50% { opacity: .35; } }
+.wake-bar { height: 4px; margin: -4px 4px 10px; border-radius: 4px; background: rgba(255, 255, 255, .06); overflow: hidden; }
+.wake-bar i { display: block; height: 100%; background: #8f7cf0; transition: width .3s; }
+.wake-last { padding: 8px 10px; border-radius: 9px; border: 1px solid var(--line-2); font-size: 12.5px; }
+.wake-last b { display: block; font-weight: 600; overflow-wrap: anywhere; }
+.wake-last span { display: block; font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+.wake-last.ok { border-color: color-mix(in srgb, var(--done) 35%, transparent); }
+.wake-last.bad { border-color: color-mix(in srgb, var(--error) 35%, transparent); }

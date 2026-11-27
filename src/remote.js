@@ -1,6 +1,6 @@
 'use strict';
 // Задачи из Telegram: текст или голос → проект → Claude Code / Codex.
-//   «сделай в проекте обби ресайзер отладку по батчам» → новая сессия Claude в ObbyResizer.
+//   «в проекте спейс раннер исправь кнопку» → новая сессия Claude в SpaceRunner.
 //   Ответ (reply) на сообщение бота о сессии → то же сообщение уходит в эту сессию.
 // Пока идёт ход, сообщение «взялся» обновляется (что сейчас делает агент) и держит кнопку «Остановить»;
 // в конце бот отвечает итогом и последним сообщением агента.
@@ -246,6 +246,33 @@ class Remote {
       if (s) resumeId = s.id;
     }
     return this.start({ agent, cwd: p.path, prompt: pend.text, resumeId, voice: pend.voice, msgId: pend.msgId, projectName: p.name });
+  }
+
+  /**
+   * Голосовая команда с компьютера (кодовое слово, src/wake.js). Кнопок тут нет: проект надо назвать,
+   * иначе ничего не запускаем. → { ok, project, agent, error }
+   */
+  async voiceCommand(text) {
+    const projects = this.list();
+    if (!projects.length) return { ok: false, error: 'Нет ни одного проекта' };
+    const parsed = parseCommand(text, projects);
+    const sticky = this.sticky && this.sticky.until > Date.now() && projects.find(p => p.key === this.sticky.key);
+    const p = parsed.project || (!parsed.candidates.length && sticky) || null;
+    if (!p) {
+      const names = parsed.candidates.slice(0, 3).map(x => x.name).join(', ');
+      return { ok: false, error: names ? 'Не уверен, какой проект: ' + names + ' — назови точнее' : 'Не понял, в каком проекте — назови его' };
+    }
+    const agent = this.pickAgent({ agent: parsed.agent }, p);
+    let resumeId = null;
+    if (parsed.mode === 'continue') {
+      const s = (p.sessions || []).filter(x => (x.agent || 'claude') === agent && resumable(x) && !this.runner.busy(x.id))
+        .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0];
+      if (s) resumeId = s.id;
+    }
+    try {
+      await this.runner.start({ agent, cwd: p.path, prompt: text, resumeId, voice: true, origin: { kind: 'voice' } });
+    } catch (e) { return { ok: false, error: e.message }; }
+    return { ok: true, project: p.name, agent: AGENT_NAME[agent] };
   }
 
   async continueSession(sid, text, msg, voice) {

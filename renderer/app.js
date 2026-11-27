@@ -77,7 +77,7 @@ function render() {
   $('n-done').title = nu ? `Не смотрел: ${nu} ${plural(nu, 'проект', 'проекта', 'проектов')}` : '';
 
   const n = state.projects.length;
-  $('subtitle').textContent = n ? `${n} ${plural(n, 'проект', 'проекта', 'проектов')}` : 'Сессии Claude Code';
+  $('subtitle').textContent = n ? `${n} ${plural(n, 'проект', 'проекта', 'проектов')}` : 'Сессии ИИ';
   $('list-title').textContent = filter ? `${LABEL[filter === 'needs' ? 'needs' : filter]}` : 'Проекты';
 
   document.querySelectorAll('[data-setting]').forEach(inp => { inp.checked = !!state.settings[inp.dataset.setting]; });
@@ -361,7 +361,7 @@ function details(p) {
       </div>`);
   }
 
-  // ответ Claude — главное, что видно в раскрытой карточке
+  // ответ ИИ — главное, что видно в раскрытой карточке
   const showAnswer = sel.status !== 'working' && !!(sel.answer || sel.reply);
   if (showAnswer) {
     const short = sel.answer;
@@ -376,14 +376,14 @@ function details(p) {
     parts.push(`<div class="section-label">Задача</div><div class="prompt">${esc(sel.prompt)}</div>`);
   }
 
-  const agentName = AGENT_NAME[sel.agent] || 'Claude';
+  const agentName = AGENT_NAME[sel.agent] || 'ИИ';
   // «Сделал» — только когда просили что-то сделать; на вопрос или выбор надо ответить в самом чате
   const isQuestion = /^(Реши|Решить|Выбери|Ответь|Вопрос|Скажи|Подтверди|Нужно разрешение|Разреши)/i.test(sel.text || '') || /\?\s*$/.test(sel.text || '');
   if (sel.status === 'needs' && !isQuestion && !(sel.action && sel.action.type === 'upload')) {
     // агент попросил что-то сделать — отметить, что сделал (и при желании сразу сказать ему)
     parts.push(`
       <div class="todo">
-        <div class="todo-text"><b>Сделал, что просил ${esc(agentName)}?</b>
+        <div class="todo-text"><b>Сделал, что просил ИИ?</b>
           <span>${sel.openable ? `«→ ${esc(agentName)}» откроет ${sel.agent === 'cursor' ? 'проект' : 'сессию'}, «Сделал» уже будет в буфере: Ctrl+V и Enter` : 'Карточка перестанет ждать тебя'}</span></div>
         <div class="todo-actions">
           ${sel.openable ? `<button class="btn" data-act="user-done" data-tell="1" data-id="${esc(sel.id)}">Сделал → ${esc(agentName)}</button>` : ''}
@@ -399,7 +399,7 @@ function details(p) {
     <div class="actions">
       ${sel.openable ? `<button class="btn primary" data-act="open-claude" data-id="${esc(sel.id)}">
         <svg viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>
-        Открыть в ${esc(agentName)}</button>` : ''}
+        ${AGENT_NAME[sel.agent] ? `Открыть в ${esc(agentName)}` : 'Открыть сессию'}</button>` : ''}
       ${!sel.openable && sel.resumable ? `<button class="btn" data-act="open-terminal" data-id="${esc(sel.id)}" title="Продолжить эту сессию в терминале">
         <svg viewBox="0 0 24 24"><path d="M4 5h16v14H4zM7 9l3 3-3 3M12 15h5"/></svg>
         Терминал</button>` : ''}
@@ -464,14 +464,14 @@ function composerHtml(p, sel) {
     out.push(`
       <div class="runbar">
         <span class="spinner"></span>
-        <div class="runbar-text"><b>${run.origin === 'telegram' ? 'Задача из Telegram' : 'Задача из программы'} · ${esc(AGENT_NAME[run.agent] || run.agent)}</b>
+        <div class="runbar-text"><b>${run.origin === 'telegram' ? 'Задача из Telegram' : run.origin === 'voice' ? 'Голосовая команда' : 'Задача из программы'} · ${esc(AGENT_NAME[run.agent] || run.agent)}</b>
           <span>${esc(run.activity || run.prompt)}</span></div>
         <button class="btn" data-act="run-stop" data-id="${esc(run.id)}">Остановить</button>
       </div>`);
   }
   const found = id => { const e = (state.aiEngines || []).find(x => x.id === id); return !e || e.found; };
   const opts = [];
-  if (sel.resumable && !run) opts.push(['session', `В эту сессию · ${AGENT_NAME[sel.agent] || 'Claude'}`]);
+  if (sel.resumable && !run) opts.push(['session', AGENT_NAME[sel.agent] ? `В эту сессию · ${AGENT_NAME[sel.agent]}` : 'В эту сессию']);
   if (found('claude')) opts.push(['new-claude', 'Новая сессия · Claude']);
   if (found('codex')) opts.push(['new-codex', 'Новая сессия · Codex']);
   if (!opts.length) return out.join('');
@@ -699,7 +699,7 @@ function remoteSection(t, p) {
       <div class="field" style="margin-top:8px"><input id="tg-stt-key" type="password" placeholder="${r.sttProvider === 'openai' ? 'sk-…' : 'gsk_…'}" spellcheck="false" autocomplete="off"><button class="btn primary" data-tg="stt-save">Сохранить</button></div>
       <button class="link" data-tg="stt-page">Где взять ключ ${esc(STT_TITLE[r.sttProvider] || '')}</button>`;
   }
-  h += `<div class="hint">Напиши или скажи: «сделай в проекте обби ресайзер отладку по батчам» — проект найду сам, «кодекс» в тексте — отдам Codex.
+  h += `<div class="hint">Напиши или скажи: «в проекте &lt;название&gt; исправь баг с кнопкой» — проект найду сам, «кодекс» в тексте — отдам Codex.
     Ответ на моё сообщение о сессии уйдёт в эту сессию. В боте: <code>/projects</code>, <code>/stop</code>.</div>`;
   return h;
 }
@@ -960,8 +960,8 @@ function renderPlatforms() {
       </div>`;
   }).join('');
   const html = `
-    <p class="hint" style="margin-top:0">Войди в кабинет один раз — дальше Claude просит программу загрузить билд в
-      <b>черновик</b>, на модерацию отправляешь ты. Ключи входа Claude не видит.
+    <p class="hint" style="margin-top:0">Войди в кабинет один раз — дальше ИИ просит программу загрузить билд в
+      <b>черновик</b>, на модерацию отправляешь ты. Ключи входа ИИ не видит.
       Если на площадке у тебя несколько кабинетов — «+ ещё аккаунт» и выбери, какие проекты куда.</p>
     <div class="pf-list">${rows}</div>`;
   if (html !== pfHtml) { $('pf-body').innerHTML = html; pfHtml = html; }
