@@ -91,7 +91,8 @@ function ensureAppIcon() {
 /** Ссылка, которая открывает сессию в её программе: Claude (сессия), Codex (тред), Cursor (папка проекта). */
 function openLink(s, force = false) {
   const agent = s.agent || 'claude';
-  if (agent === 'codex') return /^[0-9a-f-]{36}$/i.test(s.id || '') ? 'codex://threads/' + s.id : null;
+  // id треда Codex бывает и UUID, и вида thr_…; cwd-… — наша запасная сессия без хуков, её не открыть
+  if (agent === 'codex') return /^(?!cwd-)[A-Za-z0-9_-]{6,}$/.test(s.id || '') ? 'codex://threads/' + s.id : null;
   if (agent === 'cursor') {
     const p = String(s.projectPath || s.cwd || '').replace(/\\/g, '/');
     return /^[A-Za-z]:\//.test(p) || p.startsWith('/') ? 'cursor://file/' + encodeURI(p) : null;

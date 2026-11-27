@@ -142,7 +142,7 @@ const C = {
 };
 
 /** Хуки в формате Claude Code / Codex: событие → [{matcher?, hooks:[{type,command,timeout}]}] */
-function mergeGroupHooks(hooks, events, command, on) {
+function mergeGroupHooks(hooks, events, command, on, timeouts = {}) {
   for (const ev of Object.keys(hooks)) {
     hooks[ev] = (hooks[ev] || []).map(g => ({ ...g, hooks: (g.hooks || []).filter(h => !isOurs(h.command)) }))
       .filter(g => g.hooks.length);
@@ -150,7 +150,7 @@ function mergeGroupHooks(hooks, events, command, on) {
   }
   if (!on) return hooks;
   for (const [ev, matcher] of events) {
-    const h = { type: 'command', command, timeout: 10 };
+    const h = { type: 'command', command, timeout: timeouts[ev] || 10 };
     (hooks[ev] = hooks[ev] || []).push(matcher ? { matcher, hooks: [h] } : { hooks: [h] });
   }
   return hooks;
@@ -196,7 +196,7 @@ const AGENTS = {
       const obj = s || {};
       obj.hooks = mergeGroupHooks(obj.hooks || {}, [
         ['SessionStart'], ['UserPromptSubmit'], ['PermissionRequest'], ['PostToolUse'], ['Stop'], ['SessionEnd'],
-      ], runtimeCmd({ hooks: true }) + ' hook --agent codex', on);
+      ], runtimeCmd({ hooks: true }) + ' hook --agent codex', on, { SessionEnd: 3 }); // Codex не даёт SessionEnd больше 3 с
       if (on || s) writeIfChanged(f, JSON.stringify(obj, null, 2) + '\n');
       setBlock(path.join(C.codexDir, 'AGENTS.md'), on);
       setSkill(path.join(C.codexDir, 'skills'), on);
