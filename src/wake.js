@@ -79,7 +79,7 @@ class Wake {
       enabled: !!c.enabled, word: c.word || DEFAULT_WORD, variants: c.variants || [],
       installed: this.installed(), state: this.state, error: this.error, progress: this.progress, device: this.device,
       training: this.training ? this.training.length : null, trainN: TRAIN_N,
-      hasKey: !!this.sttKey(), last: this.last,
+      hasKey: !!this.sttKey(), sttProvider: this.sttProvider() || 'groq', last: this.last,
     };
   }
 

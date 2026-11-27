@@ -192,7 +192,15 @@ const titles = a => {
 };
 // кабинет разработчика, которому принадлежит игра: под одним входом их может быть несколько
 const ownerOf = a => (a.owner && (a.owner.title || a.owner.login)) || '';
-const titleOf = a => { const t = (a.draft && a.draft.title) || (a['published-version'] && a['published-version'].title) || {}; return typeof t === 'string' ? t : t.ru || t.en || Object.values(t)[0] || ''; };
+// название для людей: русское, иначе английское; у черновика его может не быть — тогда из опубликованной версии
+const titleOf = a => {
+  for (const v of [a.draft, a['published-version']]) {
+    const t = v && v.title;
+    const s = typeof t === 'string' ? t : t && typeof t === 'object' ? t.ru || t.en || Object.values(t).find(x => typeof x === 'string' && x) : '';
+    if (s) return s;
+  }
+  return '';
+};
 
 /** Похожесть строк 0…1 (по расстоянию Левенштейна). */
 function similarity(a, b) {
@@ -252,7 +260,7 @@ async function resolveGame(job, conf, call, platforms) {
     remember(String(hits[0].id));
     return (await api(call, 'GET', `application/${hits[0].id}`)).data; // полная карточка (черновик, опубликованная версия)
   }
-  const list = (hits.length > 1 ? hits : games).slice(0, 15).map(g => `${titleOf(g)} — ${g.id}${ownerOf(g) ? ' (' + ownerOf(g) + ')' : ''}`).join('; ');
+  const list = (hits.length > 1 ? hits : games).slice(0, 15).map(g => `${titleOf(g) || '(без названия)'} — ${g.id}${ownerOf(g) ? ' (' + ownerOf(g) + ')' : ''}`).join('; ');
   throw new Error(`${hits.length > 1 ? 'Несколько игр подходят под' : 'Не нашёл игру'} «${projectName(job)}» в Яндекс Играх (аккаунт ${a.name}). ` +
     `Укажи --game <номер>. Игры: ${list || 'нет'}`);
 }

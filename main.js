@@ -921,7 +921,7 @@ async function takeScreenshot(file) {
     // лист «Голосовые команды» в виде «слушаю» (подставное состояние, в конфиг не пишется)
     await win.webContents.executeJavaScript("closeTelegram && closeTelegram(); document.getElementById('btn-voice').click()");
     await new Promise(r => setTimeout(r, 900));
-    await win.webContents.executeJavaScript("state.wake = Object.assign({}, state.wake, { enabled: true, state: 'listening', word: 'ГеймХелпер', variants: ['гейм хелпер', 'гейм хелпа'], device: 'Микрофон (Realtek)', last: { text: 'в проекте SpaceRunner собери билд', ok: true, msg: 'SpaceRunner · Claude' } }); vHtml = ''; renderVoice();");
+    await win.webContents.executeJavaScript("state.wake = Object.assign({}, state.wake, { enabled: true, state: 'listening', word: 'ГеймХелпер', variants: ['гейм хелпер', 'гейм хелпа'], device: 'Микрофон (Realtek)', " + (process.argv.includes('--nokey') ? 'hasKey: false, ' : '') + "last: { text: 'в проекте SpaceRunner собери билд', ok: true, msg: 'SpaceRunner · Claude' } }); vHtml = ''; renderVoice();");
     await new Promise(r => setTimeout(r, 500));
     fs.writeFileSync(file.replace(/\.png$/, '-voice.png'), (await win.webContents.capturePage()).toPNG());
   }

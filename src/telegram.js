@@ -229,40 +229,57 @@ class Telegram {
     return {
       perm: r.perm || 'auto',
       agent: r.agent || 'auto',
-      sttProvider: r.sttProvider || 'groq',
+      sttProvider: this.stt().provider || 'groq',
       sttKey: !!this.sttKey(),
     };
   }
 
   setRemote(patch) {
-    if (!this.t) return;
-    const r = Object.assign({}, this.t.remote || {});
-    if (patch.perm && ['auto', 'edits', 'full'].includes(patch.perm)) r.perm = patch.perm;
-    if (patch.agent && ['auto', 'claude', 'codex'].includes(patch.agent)) r.agent = patch.agent;
-    if (patch.sttProvider && ['groq', 'openai'].includes(patch.sttProvider)) r.sttProvider = patch.sttProvider;
-    this.t.remote = r;
+    if (patch.sttProvider && ['groq', 'openai'].includes(patch.sttProvider)) {
+      this.stt().provider = patch.sttProvider; // распознавание речи — общее для программы, бот не нужен
+    }
+    if (this.t) {
+      const r = Object.assign({}, this.t.remote || {});
+      if (patch.perm && ['auto', 'edits', 'full'].includes(patch.perm)) r.perm = patch.perm;
+      if (patch.agent && ['auto', 'claude', 'codex'].includes(patch.agent)) r.agent = patch.agent;
+      this.t.remote = r;
+    }
     this.save(); this.onChange();
   }
 
+  /**
+   * Ключ распознавания речи (Whisper) хранится отдельно от бота — в cfg.stt: им пользуются и голосовые
+   * команды с компьютера, и ответ голосом с уведомления. Старые версии держали его в cfg.telegram.remote — переносим.
+   */
+  stt() {
+    if (!this.cfg.stt) this.cfg.stt = {};
+    const s = this.cfg.stt;
+    const old = this.t && this.t.remote;
+    if (old && (old.sttKeyEnc || old.sttKeyPlain || old.sttProvider)) {
+      if (!s.keyEnc && !s.keyPlain) { if (old.sttKeyEnc) s.keyEnc = old.sttKeyEnc; if (old.sttKeyPlain) s.keyPlain = old.sttKeyPlain; }
+      if (!s.provider && old.sttProvider) s.provider = old.sttProvider;
+      delete old.sttKeyEnc; delete old.sttKeyPlain; delete old.sttProvider;
+      this.save();
+    }
+    return s;
+  }
+
   sttKey() {
-    const r = this.t && this.t.remote;
-    if (!r) return null;
+    const s = this.stt();
     try {
-      if (r.sttKeyEnc && safeStorage.isEncryptionAvailable()) return safeStorage.decryptString(Buffer.from(r.sttKeyEnc, 'base64'));
+      if (s.keyEnc && safeStorage.isEncryptionAvailable()) return safeStorage.decryptString(Buffer.from(s.keyEnc, 'base64'));
     } catch { return null; }
-    return r.sttKeyPlain || null;
+    return s.keyPlain || null;
   }
 
   setSttKey(provider, key) {
-    if (!this.t) return;
-    const r = Object.assign({}, this.t.remote || {});
-    delete r.sttKeyEnc; delete r.sttKeyPlain;
-    if (provider) r.sttProvider = provider;
+    const s = this.stt();
+    delete s.keyEnc; delete s.keyPlain;
+    if (provider) s.provider = provider;
     if (key) {
-      if (safeStorage.isEncryptionAvailable()) r.sttKeyEnc = safeStorage.encryptString(key).toString('base64');
-      else r.sttKeyPlain = key;
+      if (safeStorage.isEncryptionAvailable()) s.keyEnc = safeStorage.encryptString(key).toString('base64');
+      else s.keyPlain = key;
     }
-    this.t.remote = r;
     this.save(); this.onChange();
   }
 
