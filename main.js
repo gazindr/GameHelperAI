@@ -6,7 +6,7 @@ const path = require('path');
 const store = require('./src/store');
 const icons = require('./src/icons');
 const importer = require('./src/importer');
-const { Monitors, loadAll: loadMonitors } = require('./src/monitors');
+const { Monitors, loadAll: loadMonitors, findClaude } = require('./src/monitors');
 const R = require('./reporter/cgh');
 const { Telegram } = require('./src/telegram');
 const { Bridge } = require('./src/bridge');
@@ -119,6 +119,14 @@ function refresh() {
   if (win && !win.isDestroyed()) win.webContents.send('state', publicState());
 }
 
+let claudeCli = null; // путь к claude.exe для мониторов «Спросить Claude» (ищем раз в 10 минут)
+function claudeCliFound() {
+  if (!claudeCli || Date.now() - claudeCli.at > 600000) {
+    try { claudeCli = { at: Date.now(), path: findClaude() }; } catch { claudeCli = { at: Date.now(), path: null }; }
+  }
+  return !!claudeCli.path;
+}
+
 function publicState() {
   return {
     ...model,
@@ -128,6 +136,8 @@ function publicState() {
     update: updater ? updater.publicState() : null,
     agents,
     platforms: platforms ? platforms.publicState() : [],
+    monitorConfigs: monitors ? monitors.publicConfigs() : [],
+    claudeCli: claudeCliFound(),
   };
 }
 
@@ -199,7 +209,7 @@ function detectMonitorChanges(list) {
     const prev = prevMonitors && prevMonitors.get(m.id);
     if (prevMonitors && prev !== m.state && MON_TOAST[m.state]) {
       const t = MON_TOAST[m.state];
-      notify({ status: t.status, label: t.label, text: m.text, project: m.title, projectKey: 'monitor:' + m.id }, true);
+      notify({ status: t.status, label: (m.labels && m.labels[m.state]) || t.label, text: m.text, project: m.title, projectKey: 'monitor:' + m.id }, true);
       if (telegram) telegram.notify({ kind: 'monitor', id: m.id, state: m.state, project: m.title + (m.subtitle ? ' · ' + m.subtitle : ''), text: m.text, at: m.checkedAt });
     }
     next.set(m.id, m.state);
@@ -561,6 +571,18 @@ ipcMain.handle('action', async (e, a) => {
       if (u && /^https:\/\/github\.com\//.test(u)) shell.openExternal(u);
       return { ok: !!u };
     }
+    case 'monitor-save':
+      try {
+        const m = monitors.upsert(a.monitor || {});
+        refresh();
+        return { ok: true, id: m.id };
+      } catch (e) { return { ok: false, error: e.message || String(e) }; }
+    case 'monitor-ack':
+      if (monitors) { monitors.ack(a.id); refresh(); }
+      break;
+    case 'monitor-open':
+      if (monitors) monitors.openPage(a.id, win);
+      break;
     case 'monitor-remove': {
       const builtin = monitors && cfg.monitors.some(m => m.id === a.id);
       if (builtin) monitors.removeMonitor(a.id);
@@ -671,6 +693,17 @@ async function takeScreenshot(file) {
     await win.webContents.executeJavaScript("document.getElementById('btn-pf').click()");
     await new Promise(r => setTimeout(r, 700));
     fs.writeFileSync(file.replace(/\.png$/, '-platforms.png'), (await win.webContents.capturePage()).toPNG());
+  }
+  if (process.argv.includes('--monitors')) {
+    const shot = async (js, suffix) => {
+      await win.webContents.executeJavaScript(js);
+      await new Promise(r => setTimeout(r, 600));
+      fs.writeFileSync(file.replace(/\.png$/, suffix + '.png'), (await win.webContents.capturePage()).toPNG());
+    };
+    await shot("document.getElementById('btn-mon').click()", '-monitors');
+    await shot("document.querySelector('[data-mf-act=new]').click()", '-monitors-page');
+    await shot("document.querySelector('[data-mf-type=ai]').click()", '-monitors-ai');
+    await shot("document.querySelector('[data-mf-type=yandex-moderation]').click()", '-monitors-yandex');
   }
   if (process.argv.includes('--connections')) {
     win.webContents.send('open-connections');

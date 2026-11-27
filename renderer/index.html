@@ -40,6 +40,9 @@
   <div class="toolbar">
     <div class="toolbar-title" id="list-title">Проекты</div>
     <div class="toolbar-actions">
+      <button class="icon-btn" id="btn-mon" title="Мониторы: следить за сайтами, новостями, модерацией">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 12l6-4"/><circle cx="12" cy="12" r="4.5"/></svg>
+      </button>
       <button class="icon-btn" id="btn-pf" title="Площадки: вход и автозагрузка билдов">
         <svg viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"/></svg>
       </button>
@@ -88,6 +91,20 @@
         <button class="icon-btn sheet-close" id="tg-close" title="Закрыть"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
       </div>
       <div class="sheet-body" id="tg-body"></div>
+    </div>
+  </div>
+
+  <div class="sheet-backdrop" id="mon-sheet" hidden>
+    <div class="sheet">
+      <div class="sheet-head">
+        <div class="sheet-icon mon-icon"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 12l6-4"/><circle cx="12" cy="12" r="4.5"/></svg></div>
+        <div>
+          <div class="sheet-title" id="mon-sheet-title">Мониторы</div>
+          <div class="sheet-sub">Программа сама проверяет и сообщает, когда что-то случилось</div>
+        </div>
+        <button class="icon-btn sheet-close" id="mon-close" title="Закрыть"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+      </div>
+      <div class="sheet-body" id="mon-body"></div>
     </div>
   </div>
 

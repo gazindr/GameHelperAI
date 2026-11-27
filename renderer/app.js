@@ -120,8 +120,10 @@ function renderMonitors() {
   const mons = state.monitors || [];
   const html = mons.map(m => {
     const items = (m.items || []).map(i => `<span class="chip c-${i.state}"><b></b>${esc(i.label)} · ${esc(i.text)}</span>`).join('');
-    const canLogin = (m.actions || []).includes('login');
-    const canCheck = (m.actions || []).includes('check');
+    const acts = m.actions || [];
+    const canLogin = acts.includes('login');
+    const canCheck = acts.includes('check');
+    const yandex = !m.type || m.type === 'yandex-moderation';
     return `
       <div class="mon m-${esc(m.state)}" data-id="${esc(m.id)}">
         <div class="radar"><i></i><b></b></div>
@@ -129,7 +131,7 @@ function renderMonitors() {
           <div class="mon-row1">
             <span class="mon-title">${esc(m.title || m.id)}</span>
             ${m.subtitle ? `<span class="mon-sub">${esc(m.subtitle)}</span>` : ''}
-            <span class="mon-state">${MON_LABEL[m.state] || esc(m.state)}</span>
+            <span class="mon-state">${esc((m.labels && m.labels[m.state]) || MON_LABEL[m.state] || m.state)}</span>
           </div>
           <div class="mon-text">${esc(m.text || '')}</div>
           ${items ? `<div class="mon-items">${items}</div>` : ''}
@@ -141,10 +143,15 @@ function renderMonitors() {
           </div>
         </div>
         <div class="mon-actions">
+          ${acts.includes('ack') ? `<button class="btn small" data-mact="monitor-ack" title="Отметить, что видел: монитор снова будет ждать нового">Понятно</button>` : ''}
+          ${acts.includes('open') ? `<button class="btn small-plain" data-mact="monitor-open" title="Открыть страницу в окне программы — посмотреть или войти на сайт">Открыть</button>` : ''}
+          ${canLogin && !yandex && m.state === 'login' ? `<button class="btn small" data-mact="monitor-login">Войти</button>` : ''}
           ${canCheck ? `<button class="icon-btn" data-mact="monitor-check" title="Проверить сейчас"><svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg></button>` : ''}
-          ${canLogin && m.via !== 'chrome' && m.builtin ? `<button class="btn small" data-mact="chrome-setup">Через Chrome</button>` : ''}
+          ${canLogin && yandex && m.via !== 'chrome' && m.state === 'login' ? `<button class="btn small" data-mact="monitor-login">Войти</button>` : ''}
+          ${canLogin && yandex && m.via !== 'chrome' && m.builtin ? `<button class="btn small" data-mact="chrome-setup">Через Chrome</button>` : ''}
           ${canLogin && m.via === 'chrome' && m.state === 'login' ? `<button class="btn small" data-mact="monitor-login">Войти в Chrome</button>` : ''}
           ${m.via === 'chrome' && m.state === 'paused' ? `<button class="btn small" data-mact="chrome-setup">Проверить Chrome</button>` : ''}
+          ${acts.includes('edit') ? `<button class="icon-btn" data-mact="monitor-edit" title="Изменить монитор"><svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4"/></svg></button>` : ''}
           <button class="icon-btn" data-mact="monitor-remove" title="Убрать монитор"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
         </div>
       </div>`;
@@ -159,6 +166,7 @@ $('monitors').addEventListener('click', e => {
   if (!b || !mon) return;
   if (b.dataset.mact === 'monitor-remove' && !confirm('Убрать этот монитор?')) return;
   if (b.dataset.mact === 'chrome-setup') return openChromeSheet();
+  if (b.dataset.mact === 'monitor-edit') return openMonSheet(mon.dataset.id);
   cgh.action({ type: b.dataset.mact, id: mon.dataset.id });
 });
 
@@ -818,7 +826,153 @@ function autoOpenAgents() {
   if (!list.some(a => a.connected) && list.some(a => a.installed)) openAgents();
 }
 
-cgh.onState(s => { state = s; render(); renderTelegram(); renderChromeSheet(); renderUpdate(); renderAgents(); renderPlatforms(); autoOpenAgents(); });
+// ───────── мониторы: список и форма добавления ─────────
+const MT = {
+  page: { name: 'Страница сайта', sub: 'изменения или нужный текст на странице' },
+  ai: { name: 'Спросить Claude', sub: 'Claude сам ищет ответ на твой вопрос в интернете' },
+  'yandex-moderation': { name: 'Модерация Яндекс Игр', sub: 'когда черновик можно отправить' },
+};
+const EVERY = [[5, '5 минут'], [15, '15 минут'], [30, '30 минут'], [60, 'час'], [180, '3 часа'], [360, '6 часов'], [720, '12 часов'], [1440, 'сутки']];
+const EVERY_DEF = { page: 60, ai: 360, 'yandex-moderation': 30 };
+const EVERY_MIN = { page: 5, ai: 30, 'yandex-moderation': 10 };
+let monForm = null; // null — список; иначе черновик формы
+let monMsg = null;
+let monSheetHtml = '';
+
+const everyText = n => (EVERY.find(e => e[0] === n) || [0, n + ' мин'])[1];
+
+function monSummary(c) {
+  if (c.type === 'page') {
+    const what = c.mode === 'appear' ? `появится «${c.match}»` : c.mode === 'disappear' ? `пропадёт «${c.match}»` : 'страница изменится';
+    return `${c.url} — когда ${what}`;
+  }
+  if (c.type === 'ai') return c.prompt;
+  return (c.apps || []).map(a => a.account || a.id).join(', ');
+}
+
+function renderMonSheet(force) {
+  if ($('mon-sheet').hidden || !state) return;
+  if (monForm && !force) return; // форму не перерисовываем, пока её заполняют
+  $('mon-sheet-title').textContent = monForm ? (monForm.id ? 'Изменить монитор' : 'Новый монитор') : 'Мониторы';
+  const html = monForm ? monFormHtml() : monListHtml();
+  if (html !== monSheetHtml || force) { $('mon-body').innerHTML = html; monSheetHtml = html; }
+}
+
+function monListHtml() {
+  const list = state.monitorConfigs || [];
+  const rows = list.map(c => `
+    <div class="pf-row" data-id="${esc(c.id)}">
+      <div class="pf-head"><span class="pf-name">${esc(c.title)}</span><span class="pf-st">${esc((MT[c.type] || {}).name || c.type)} · раз в ${esc(everyText(c.everyMin))}</span></div>
+      <div class="pf-note mon-sum">${esc(monSummary(c))}</div>
+      <div class="pf-actions">
+        <button class="btn small-plain" data-mf-act="edit">Изменить</button>
+        <button class="btn small-plain ghost danger" data-mf-act="remove">Убрать</button>
+      </div>
+    </div>`).join('');
+  return `
+    ${list.length ? `<div class="pf-list">${rows}</div>` : '<p class="hint" style="margin-top:0">Пока ни одного монитора. Монитор сам проверяет сайт или вопрос по расписанию и присылает уведомление (и в Telegram, если он подключён), когда что-то случилось.</p>'}
+    <div class="actions"><button class="btn primary" data-mf-act="new">+ Добавить монитор</button></div>`;
+}
+
+function opt(v, label, cur) { return `<option value="${esc(v)}"${String(v) === String(cur) ? ' selected' : ''}>${esc(label)}</option>`; }
+
+function monFormHtml() {
+  const f = monForm;
+  const types = Object.keys(MT).map(t => `
+    <button class="mt${f.type === t ? ' on' : ''}" data-mf-type="${t}" ${f.id && f.type !== t ? 'disabled' : ''}>
+      <b>${esc(MT[t].name)}</b><span>${esc(MT[t].sub)}</span></button>`).join('');
+  const every = EVERY.filter(e => e[0] >= EVERY_MIN[f.type]).map(e => opt(e[0], 'раз в ' + e[1], f.everyMin)).join('');
+  let fields = '';
+  if (f.type === 'page') {
+    fields = `
+      <label class="mf"><span>Адрес страницы</span><input data-mf="url" value="${esc(f.url)}" placeholder="https://help.openai.com/en/articles/6825453-chatgpt-release-notes" spellcheck="false"></label>
+      <label class="mf"><span>Сообщить, когда</span><select data-mf="mode">
+        ${opt('change', 'страница изменится', f.mode)}${opt('appear', 'на странице появится текст', f.mode)}${opt('disappear', 'со страницы пропадёт текст', f.mode)}
+      </select></label>
+      ${f.mode && f.mode !== 'change' ? `<label class="mf"><span>Текст</span><input data-mf="match" value="${esc(f.match)}" placeholder="например: GPT-6" spellcheck="false"></label>` : ''}
+      <label class="mf"><span>Только часть страницы <i>необязательно</i></span><input data-mf="selector" value="${esc(f.selector)}" placeholder="CSS-селектор, например main или #news" spellcheck="false"></label>
+      <div class="hint">Если на странице есть часы, счётчики или реклама, «изменится» будет срабатывать часто: укажи часть страницы
+        или выбери «появится текст». Если на сайт нужно войти, после сохранения нажми «Открыть» на карточке и войди.</div>`;
+  } else if (f.type === 'ai') {
+    fields = `
+      <label class="mf"><span>Что проверять</span><textarea data-mf="prompt" rows="4" placeholder="Вышла ли новая версия ChatGPT (новее той, что была в прошлый раз)? Сработать, когда OpenAI объявит новую модель.">${esc(f.prompt)}</textarea></label>
+      <div class="mf"><span>Модель</span><div class="seg">
+        ${['haiku', 'sonnet', 'opus'].map(x => `<button class="${(f.model || 'sonnet') === x ? 'on' : ''}" data-mf-model="${x}">${x[0].toUpperCase() + x.slice(1)}</button>`).join('')}
+      </div></div>
+      <div class="hint">Claude Code ищет ответ в интернете и сравнивает с прошлой проверкой. Каждая проверка тратит лимиты твоей
+        подписки Claude, поэтому не ставь слишком часто. Haiku дешевле всех.
+        ${state.claudeCli ? '' : '<br><b class="warn-text">Claude Code на этом компьютере не найден: сначала установи его.</b>'}</div>`;
+  } else {
+    fields = `
+      <label class="mf"><span>Игра</span><input data-mf="subtitle" value="${esc(f.subtitle)}" placeholder="как подписать карточку"></label>
+      <label class="mf"><span>Черновики: по одному в строке, номер или ссылка, потом подпись</span><textarea data-mf="apps" rows="3" placeholder="658412 мой-аккаунт&#10;https://games.yandex.ru/console/application/659117 второй-аккаунт" spellcheck="false">${esc(f.apps)}</textarea></label>
+      <div class="hint">Номер черновика — число в адресе его страницы в консоли Яндекс Игр. После сохранения нажми на карточке «Войти» или «Через Chrome».</div>`;
+  }
+  return `
+    <div class="mt-list">${types}</div>
+    <label class="mf"><span>Название <i>необязательно</i></span><input data-mf="title" value="${esc(f.title)}" placeholder="например: ${f.type === 'ai' ? 'Новая версия ChatGPT' : f.type === 'page' ? 'Новости OpenAI' : 'Модерация · Яндекс Игры'}"></label>
+    ${fields}
+    <label class="mf"><span>Проверять</span><select data-mf="everyMin">${every}</select></label>
+    ${monMsg ? `<div class="err">${esc(monMsg)}</div>` : ''}
+    <div class="actions"><button class="btn primary" data-mf-act="save">${f.id ? 'Сохранить' : 'Добавить'}</button><button class="btn ghost-plain" data-mf-act="cancel">Отмена</button></div>`;
+}
+
+function formFromConfig(c) {
+  return { ...c, everyTouched: true, apps: (c.apps || []).map(a => `${a.id} ${a.account && a.account !== String(a.id) ? a.account : ''}`.trim()).join('\n') };
+}
+
+function openMonSheet(id) {
+  monMsg = null; monSheetHtml = '';
+  const c = id && (state.monitorConfigs || []).find(x => x.id === id);
+  monForm = c ? formFromConfig(c) : null;
+  $('mon-sheet').hidden = false;
+  renderMonSheet(true);
+}
+function closeMonSheet() { $('mon-sheet').hidden = true; monForm = null; }
+function setMonType(t) {
+  monForm.type = t;
+  // интервал по умолчанию у каждого типа свой, пока его не выбрали руками
+  if (!monForm.everyTouched || !EVERY.some(e => e[0] === monForm.everyMin && e[0] >= EVERY_MIN[t])) monForm.everyMin = EVERY_DEF[t];
+  renderMonSheet(true);
+}
+$('btn-mon').addEventListener('click', () => openMonSheet());
+$('mon-close').addEventListener('click', closeMonSheet);
+$('mon-sheet').addEventListener('click', e => { if (e.target === $('mon-sheet')) closeMonSheet(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('mon-sheet').hidden) closeMonSheet(); });
+$('mon-body').addEventListener('input', e => {
+  const k = e.target.dataset.mf;
+  if (!k || !monForm) return;
+  monForm[k] = k === 'everyMin' ? Number(e.target.value) : e.target.value;
+  if (k === 'everyMin') monForm.everyTouched = true;
+  if (k === 'mode') renderMonSheet(true);
+});
+$('mon-body').addEventListener('click', async e => {
+  const t = e.target.closest('[data-mf-type]');
+  if (t) return setMonType(t.dataset.mfType);
+  const mdl = e.target.closest('[data-mf-model]');
+  if (mdl) { monForm.model = mdl.dataset.mfModel; return renderMonSheet(true); }
+  const b = e.target.closest('[data-mf-act]');
+  if (!b) return;
+  const act = b.dataset.mfAct;
+  const row = b.closest('.pf-row');
+  if (act === 'new') { monForm = { type: 'page', mode: 'change', model: 'sonnet', everyMin: EVERY_DEF.page }; monMsg = null; return renderMonSheet(true); }
+  if (act === 'edit') return openMonSheet(row.dataset.id);
+  if (act === 'remove') {
+    if (!confirm('Убрать этот монитор?')) return;
+    await cgh.action({ type: 'monitor-remove', id: row.dataset.id });
+    return;
+  }
+  if (act === 'cancel') { monForm = null; monMsg = null; return renderMonSheet(true); }
+  if (act === 'save') {
+    b.disabled = true;
+    const r = await cgh.action({ type: 'monitor-save', monitor: monForm });
+    if (r && r.ok) { closeMonSheet(); return; }
+    monMsg = (r && r.error) || 'Не получилось сохранить';
+    renderMonSheet(true);
+  }
+});
+
+cgh.onState(s => { state = s; render(); renderTelegram(); renderChromeSheet(); renderUpdate(); renderAgents(); renderPlatforms(); renderMonSheet(); autoOpenAgents(); });
 cgh.onFocusProject(key => {
   filter = null;
   expanded.add(key);

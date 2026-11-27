@@ -75,7 +75,8 @@ function projectInfo(cwd) {
 
 /** Временные папки (тестовые и служебные запуски Claude) в программе не показываем. */
 function isIgnoredCwd(cwd) {
-  return /[\\/]AppData[\\/]Local[\\/]Temp[\\/]/i.test(String(cwd || ''));
+  // временные папки и служебные папки программы (там работают мониторы «Спросить Claude»)
+  return /[\\/]AppData[\\/]Local[\\/]Temp[\\/]|[\\/]\.claude-game-helper([\\/]|$)/i.test(String(cwd || ''));
 }
 
 function clean(text, max = 160) {
@@ -270,6 +271,7 @@ function handleHook(input) {
   const ev = input.hook_event_name;
   const id = input.session_id;
   if (!ev || !id) return;
+  if (process.env.CGH_MONITOR === '1') return; // фоновая проверка монитора — это не сессия
   if (isIgnoredCwd(input.cwd)) return;
   let rec = loadSession(id) || newSession(id, input.cwd);
   if (input.agent) rec.agent = input.agent;
