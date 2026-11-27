@@ -829,7 +829,7 @@ function autoOpenAgents() {
 // ───────── мониторы: список и форма добавления ─────────
 const MT = {
   page: { name: 'Страница сайта', sub: 'изменения или нужный текст на странице' },
-  ai: { name: 'Спросить Claude', sub: 'Claude сам ищет ответ на твой вопрос в интернете' },
+  ai: { name: 'Спросить ИИ', sub: 'ИИ сам ищет ответ на твой вопрос в интернете' },
   'yandex-moderation': { name: 'Модерация Яндекс Игр', sub: 'когда черновик можно отправить' },
 };
 const EVERY = [[5, '5 минут'], [15, '15 минут'], [30, '30 минут'], [60, 'час'], [180, '3 часа'], [360, '6 часов'], [720, '12 часов'], [1440, 'сутки']];
@@ -838,6 +838,16 @@ const EVERY_MIN = { page: 5, ai: 30, 'yandex-moderation': 10 };
 let monForm = null; // null — список; иначе черновик формы
 let monMsg = null;
 let monSheetHtml = '';
+let lastEngSig = '';
+
+// монитор «Спросить ИИ»: кто ищет и насколько тщательно
+const ENGINE_TITLE = { claude: 'Claude Code', codex: 'Codex' };
+const DEPTH = [['fast', 'Быстро'], ['normal', 'Обычно'], ['deep', 'Тщательно']];
+/** Какой ИИ возьмёт «Авто»: подключённый и установленный, иначе просто установленный (как в программе). */
+function autoEngine() {
+  const list = (state && state.aiEngines) || [];
+  return list.find(e => e.found && e.connected) || list.find(e => e.found) || null;
+}
 
 const everyText = n => (EVERY.find(e => e[0] === n) || [0, n + ' мин'])[1];
 
@@ -852,7 +862,11 @@ function monSummary(c) {
 
 function renderMonSheet(force) {
   if ($('mon-sheet').hidden || !state) return;
-  if (monForm && !force) return; // форму не перерисовываем, пока её заполняют
+  // форму не перерисовываем, пока её заполняют, — кроме случая, когда нашёлся или пропал ИИ для «Спросить ИИ»
+  const engSig = JSON.stringify(state.aiEngines || []);
+  const engChanged = engSig !== lastEngSig;
+  lastEngSig = engSig;
+  if (monForm && !force && !(engChanged && monForm.type === 'ai')) return;
   $('mon-sheet-title').textContent = monForm ? (monForm.id ? 'Изменить монитор' : 'Новый монитор') : 'Мониторы';
   const html = monForm ? monFormHtml() : monListHtml();
   if (html !== monSheetHtml || force) { $('mon-body').innerHTML = html; monSheetHtml = html; }
@@ -896,12 +910,7 @@ function monFormHtml() {
   } else if (f.type === 'ai') {
     fields = `
       <label class="mf"><span>Что проверять</span><textarea data-mf="prompt" rows="4" placeholder="Вышла ли новая версия ChatGPT (новее той, что была в прошлый раз)? Сработать, когда OpenAI объявит новую модель.">${esc(f.prompt)}</textarea></label>
-      <div class="mf"><span>Модель</span><div class="seg">
-        ${['haiku', 'sonnet', 'opus'].map(x => `<button class="${(f.model || 'sonnet') === x ? 'on' : ''}" data-mf-model="${x}">${x[0].toUpperCase() + x.slice(1)}</button>`).join('')}
-      </div></div>
-      <div class="hint">Claude Code ищет ответ в интернете и сравнивает с прошлой проверкой. Каждая проверка тратит лимиты твоей
-        подписки Claude, поэтому не ставь слишком часто. Haiku дешевле всех.
-        ${state.claudeCli ? '' : '<br><b class="warn-text">Claude Code на этом компьютере не найден: сначала установи его.</b>'}</div>`;
+      ${aiFieldsHtml(f)}`;
   } else {
     fields = `
       <label class="mf"><span>Игра</span><input data-mf="subtitle" value="${esc(f.subtitle)}" placeholder="как подписать карточку"></label>
@@ -915,6 +924,30 @@ function monFormHtml() {
     <label class="mf"><span>Проверять</span><select data-mf="everyMin">${every}</select></label>
     ${monMsg ? `<div class="err">${esc(monMsg)}</div>` : ''}
     <div class="actions"><button class="btn primary" data-mf-act="save">${f.id ? 'Сохранить' : 'Добавить'}</button><button class="btn ghost-plain" data-mf-act="cancel">Отмена</button></div>`;
+}
+
+function aiFieldsHtml(f) {
+  const list = (state.aiEngines || []).filter(e => e.found);
+  const engine = f.engine || 'auto';
+  const auto = autoEngine();
+  const chosen = engine === 'auto' ? auto : (state.aiEngines || []).find(e => e.id === engine);
+  const who = chosen ? ENGINE_TITLE[chosen.id] : 'ИИ';
+  // выбор показываем, только если на компьютере больше одного ИИ (или уже выбран тот, которого нет)
+  const engines = list.length > 1 || (engine !== 'auto' && !(chosen && chosen.found))
+    ? `<div class="mf"><span>Кто ищет</span><div class="seg">
+        <button class="${engine === 'auto' ? 'on' : ''}" data-mf-engine="auto" title="Тот, что подключён в «Подключениях»">Авто${auto ? ' · ' + esc(ENGINE_TITLE[auto.id]) : ''}</button>
+        ${(state.aiEngines || []).filter(e => e.found || e.id === engine).map(e => `<button class="${engine === e.id ? 'on' : ''}" data-mf-engine="${e.id}">${esc(ENGINE_TITLE[e.id])}</button>`).join('')}
+      </div></div>`
+    : '';
+  const depth = DEPTH.map(([v, label]) => `<button class="${(f.depth || 'normal') === v ? 'on' : ''}" data-mf-depth="${v}">${label}</button>`).join('');
+  const cost = chosen && chosen.id === 'codex' ? 'лимиты твоей подписки ChatGPT' : chosen ? 'лимиты твоей подписки Claude' : 'лимиты подписки';
+  const warn = !list.length
+    ? '<br><b class="warn-text">На этом компьютере нет ни Claude Code, ни Codex: установи один из них и подключи в «Подключениях».</b>'
+    : chosen && !chosen.found ? `<br><b class="warn-text">${esc(who)} на этом компьютере не найден: выбери другой ИИ.</b>` : '';
+  return `${engines}
+      <div class="mf"><span>Насколько тщательно</span><div class="seg">${depth}</div></div>
+      <div class="hint">${esc(who)} сам ищет ответ в интернете и сравнивает с прошлой проверкой. Каждая проверка тратит ${cost},
+        поэтому не ставь слишком часто. «Быстро» — дешевле всего.${warn}</div>`;
 }
 
 function formFromConfig(c) {
@@ -949,13 +982,15 @@ $('mon-body').addEventListener('input', e => {
 $('mon-body').addEventListener('click', async e => {
   const t = e.target.closest('[data-mf-type]');
   if (t) return setMonType(t.dataset.mfType);
-  const mdl = e.target.closest('[data-mf-model]');
-  if (mdl) { monForm.model = mdl.dataset.mfModel; return renderMonSheet(true); }
+  const eng = e.target.closest('[data-mf-engine]');
+  if (eng) { monForm.engine = eng.dataset.mfEngine; return renderMonSheet(true); }
+  const dep = e.target.closest('[data-mf-depth]');
+  if (dep) { monForm.depth = dep.dataset.mfDepth; return renderMonSheet(true); }
   const b = e.target.closest('[data-mf-act]');
   if (!b) return;
   const act = b.dataset.mfAct;
   const row = b.closest('.pf-row');
-  if (act === 'new') { monForm = { type: 'page', mode: 'change', model: 'sonnet', everyMin: EVERY_DEF.page }; monMsg = null; return renderMonSheet(true); }
+  if (act === 'new') { monForm = { type: 'page', mode: 'change', engine: 'auto', depth: 'normal', everyMin: EVERY_DEF.page }; monMsg = null; return renderMonSheet(true); }
   if (act === 'edit') return openMonSheet(row.dataset.id);
   if (act === 'remove') {
     if (!confirm('Убрать этот монитор?')) return;

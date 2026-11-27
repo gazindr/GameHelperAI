@@ -6,7 +6,7 @@ const path = require('path');
 const store = require('./src/store');
 const icons = require('./src/icons');
 const importer = require('./src/importer');
-const { Monitors, loadAll: loadMonitors, findClaude } = require('./src/monitors');
+const { Monitors, loadAll: loadMonitors, findCli } = require('./src/monitors');
 const R = require('./reporter/cgh');
 const { Telegram } = require('./src/telegram');
 const { Bridge } = require('./src/bridge');
@@ -119,14 +119,6 @@ function refresh() {
   if (win && !win.isDestroyed()) win.webContents.send('state', publicState());
 }
 
-let claudeCli = null; // путь к claude.exe для мониторов «Спросить Claude» (ищем раз в 10 минут)
-function claudeCliFound() {
-  if (!claudeCli || Date.now() - claudeCli.at > 600000) {
-    try { claudeCli = { at: Date.now(), path: findClaude() }; } catch { claudeCli = { at: Date.now(), path: null }; }
-  }
-  return !!claudeCli.path;
-}
-
 function publicState() {
   return {
     ...model,
@@ -137,7 +129,7 @@ function publicState() {
     agents,
     platforms: platforms ? platforms.publicState() : [],
     monitorConfigs: monitors ? monitors.publicConfigs() : [],
-    claudeCli: claudeCliFound(),
+    aiEngines: monitors ? monitors.engines() : [], // для монитора «Спросить ИИ»: Claude Code / Codex
   };
 }
 
@@ -209,7 +201,8 @@ function detectMonitorChanges(list) {
     const prev = prevMonitors && prevMonitors.get(m.id);
     if (prevMonitors && prev !== m.state && MON_TOAST[m.state]) {
       const t = MON_TOAST[m.state];
-      notify({ status: t.status, label: (m.labels && m.labels[m.state]) || t.label, text: m.text, project: m.title, projectKey: 'monitor:' + m.id }, true);
+      notify({ status: t.status, label: (m.labels && m.labels[m.state]) || t.label, text: m.text, project: m.title, projectKey: 'monitor:' + m.id,
+        monitorId: m.id, monitorState: m.state });
       if (telegram) telegram.notify({ kind: 'monitor', id: m.id, state: m.state, project: m.title + (m.subtitle ? ' · ' + m.subtitle : ''), text: m.text, at: m.checkedAt });
     }
     next.set(m.id, m.state);
@@ -358,7 +351,11 @@ function notify(s) {
     text: s.text,
     key: s.projectKey,
     sound: cfg.sound,
+    sessionId: s.monitorId ? undefined : s.id, // у сессий агентов: клик откроет её в Claude / Codex / Cursor
+    monitorId: s.monitorId,
+    monitorState: s.monitorState,
   };
+  payload.hint = toastHint(payload);
   while (toasts.length >= TOAST_MAX) closeToast(toasts[0]);
   const t = new BrowserWindow({
     width: TOAST_W, height: TOAST_H,
@@ -382,6 +379,48 @@ function notify(s) {
     if (i >= 0) toasts.splice(i, 1);
     layoutToasts();
   });
+}
+
+/** Что откроет клик по уведомлению — подсказка при наведении. */
+function toastHint(p) {
+  if (p.sessionId) {
+    const s = R.loadSession(p.sessionId);
+    let link = null;
+    try { link = s && openLink(s); } catch {}
+    if (link) return 'Открыть в ' + (AGENT_NAME[s.agent || 'claude'] || 'агенте');
+  }
+  if (p.monitorId) {
+    const m = cfg.monitors.find(x => x.id === p.monitorId);
+    if (m && m.type === 'page' && p.monitorState === 'alert') return 'Открыть страницу';
+  }
+  return 'Открыть ' + APP_NAME;
+}
+
+/**
+ * Клик по уведомлению: сессию агента — сразу в её программе (Claude / Codex / Cursor) и отметить
+ * как просмотренную; сработавший монитор — отметить «Понятно» (страницу сайта — ещё и открыть).
+ * Если открыть негде — показать окно программы.
+ */
+async function openFromToast(p) {
+  if (p.sessionId) {
+    const s = R.loadSession(p.sessionId);
+    let link = null;
+    try { link = s && openLink(s, true); } catch {}
+    markSeen([p.sessionId]);
+    if (link) {
+      try { await shell.openExternal(link); return; } catch (e) { console.error('toast open', e.message); }
+    }
+    return showWindow(p.key);
+  }
+  if (p.monitorId && monitors) {
+    const m = cfg.monitors.find(x => x.id === p.monitorId);
+    if (m && p.monitorState === 'alert' && (m.type === 'page' || m.type === 'ai')) {
+      monitors.ack(m.id);
+      refresh();
+      if (m.type === 'page' && /^https?:\/\//.test(m.url || '')) { shell.openExternal(m.url); return; }
+    }
+  }
+  showWindow(p.key);
 }
 
 function layoutToasts() {
@@ -596,9 +635,9 @@ ipcMain.handle('action', async (e, a) => {
 
 ipcMain.on('toast:click', e => {
   const t = BrowserWindow.fromWebContents(e.sender);
-  const key = t && t.payload && t.payload.key;
-  showWindow(key);
+  const p = (t && t.payload) || {};
   closeToast(t);
+  openFromToast(p).catch(err => { console.error('toast click', err); showWindow(p.key); });
 });
 
 ipcMain.on('toast:close', e => closeToast(BrowserWindow.fromWebContents(e.sender)));
@@ -621,7 +660,7 @@ app.whenReady().then(async () => {
   }
   try { agents = setup.status(); } catch {}
   try { store.pruneOld(); } catch {}
-  monitors = new Monitors(cfg, persist);
+  monitors = new Monitors(cfg, persist, { connected: () => agents });
   platforms = new Platforms(cfg, persist, () => pushState(), { openInChrome });
   // «программа запущена» — для команды cgh.js upload
   const alive = () => { try { R.writeJsonAtomic(R.ALIVE_FILE, { t: Date.now(), pid: process.pid }); } catch {} };
@@ -677,6 +716,7 @@ app.whenReady().then(async () => {
 // Служебный режим: отрисовать окно и сохранить PNG (для проверки дизайна).
 async function takeScreenshot(file) {
   createWindow();
+  win.webContents.on('console-message', (_e, level, msg) => { if (level >= 2) console.log('[окно]', msg); }); // ошибки окна — в вывод
   win.showInactive();
   await new Promise(r => win.webContents.once('did-finish-load', r));
   await new Promise(r => setTimeout(r, 1200));
@@ -695,6 +735,8 @@ async function takeScreenshot(file) {
     fs.writeFileSync(file.replace(/\.png$/, '-platforms.png'), (await win.webContents.capturePage()).toPNG());
   }
   if (process.argv.includes('--monitors')) {
+    await Promise.all([findCli('claude'), findCli('codex')]); // список ИИ для формы «Спросить ИИ»
+    pushState();
     const shot = async (js, suffix) => {
       await win.webContents.executeJavaScript(js);
       await new Promise(r => setTimeout(r, 600));
@@ -725,5 +767,5 @@ function notifyForce() {
   if (!p) return;
   cfg.notifications = true;
   const s = p.sessions[0];
-  notify({ status: s.status, text: s.text, project: p.name, projectKey: p.key });
+  notify({ id: s.id, status: s.status, text: s.text, project: p.name, projectKey: p.key });
 }

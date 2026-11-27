@@ -4,13 +4,14 @@
 //
 // Типы (cfg.monitors[i].type):
 //   page              — страница сайта: «изменилась» / «появился текст» / «пропал текст»
-//   ai                — вопрос Claude (claude -p с поиском в интернете), например «вышла ли новая версия ChatGPT»
+//   ai                — вопрос ИИ с поиском в интернете (Claude Code: claude -p, Codex: codex exec --search),
+//                       например «вышла ли новая версия ChatGPT»
 //   yandex-moderation — можно ли отправить черновики Яндекс Игр на модерацию
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
-const { spawn, spawnSync } = require('child_process');
+const { spawn, spawnSync, execFile } = require('child_process');
 const { BrowserWindow } = require('electron');
 const R = require('../reporter/cgh');
 
@@ -18,7 +19,7 @@ const YANDEX_PARTITION = 'persist:yandex';
 const PAGE_PARTITION = 'persist:monitors';
 const CONSOLE_URL = 'https://games.yandex.ru/console/';
 const LOGIN_URL = 'https://passport.yandex.ru/auth?retpath=' + encodeURIComponent(CONSOLE_URL);
-const DATA_DIR = path.join(R.ROOT, 'monitor-data'); // прошлый текст страницы, прошлый ответ Claude
+const DATA_DIR = path.join(R.ROOT, 'monitor-data'); // прошлый текст страницы, прошлый ответ ИИ
 const AI_CWD = path.join(R.ROOT, 'monitor-ai');     // пустая папка: без правил проектов
 
 const TYPES = ['page', 'ai', 'yandex-moderation'];
@@ -57,7 +58,17 @@ const loadData = id => R.readJson(dataFile(id)) || {};
 function saveData(id, d) { fs.mkdirSync(DATA_DIR, { recursive: true }); R.writeJsonAtomic(dataFile(id), d); }
 function dropData(id) { try { fs.unlinkSync(dataFile(id)); } catch {} }
 
-const withTimeout = (p, ms, what) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(what + ': нет ответа')), ms))]);
+// ИИ для монитора «Спросить ИИ»: auto — тот, что подключён в «Подключениях» и установлен
+const ENGINES = ['auto', 'claude', 'codex'];
+const ENGINE_NAME = { claude: 'Claude Code', codex: 'Codex' };
+// глубина поиска: Claude — модель, Codex — сила рассуждений (модель Codex берёт сам, она часто меняется)
+const DEPTHS = ['fast', 'normal', 'deep'];
+const CLAUDE_MODEL = { fast: 'haiku', normal: 'sonnet', deep: 'opus' };
+const CODEX_EFFORT = { fast: 'low', normal: 'medium', deep: 'high' };
+const LEGACY_DEPTH = { haiku: 'fast', sonnet: 'normal', opus: 'deep' }; // раньше хранили модель Claude
+const depthOf = m => DEPTHS.includes(m.depth) ? m.depth : LEGACY_DEPTH[m.model] || 'normal';
+
+const withTimeout =(p, ms, what) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(what + ': нет ответа')), ms))]);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 // ───────── проверка настроек из формы ─────────
@@ -105,7 +116,8 @@ function normalize(input, prev) {
   } else if (type === 'ai') {
     m.prompt = String(input.prompt || '').trim().slice(0, 2000);
     if (m.prompt.length < 8) throw new Error('Опиши, что проверять — например, «вышла ли новая версия ChatGPT»');
-    m.model = ['haiku', 'sonnet', 'opus'].includes(input.model) ? input.model : 'sonnet';
+    m.engine = ENGINES.includes(input.engine) ? input.engine : 'auto';
+    m.depth = depthOf(input);
     if (!m.title) m.title = cut(m.prompt, 40);
   } else {
     m.apps = parseApps(input.apps);
@@ -115,7 +127,7 @@ function normalize(input, prev) {
   return m;
 }
 
-// ───────── Claude для монитора «Спросить Claude» ─────────
+// ───────── CLI агентов для монитора «Спросить ИИ» ─────────
 
 /** claude.exe: из PATH, из установки Claude Code или из приложения Claude (самая свежая версия). */
 function findClaude() {
@@ -144,8 +156,71 @@ function findClaude() {
   return found.length ? found[0].exe : null;
 }
 
-/** claude -p: вопрос идёт через stdin (так не ломаются кавычки и переносы строк). */
-function runClaude(exe, args, input, ms) {
+/** Запуск без оболочки (кроме .cmd) и без окна; ответ — stdout или '' при ошибке. */
+function runQuiet(exe, args, ms) {
+  return new Promise(resolve => {
+    execFile(exe, args, { encoding: 'utf8', windowsHide: true, timeout: ms, shell: /\.cmd$/i.test(exe) },
+      (_e, stdout) => resolve(String(stdout || '')));
+  });
+}
+
+/** «codex-cli 0.171.0-alpha.13.2» → строка для сравнения версий. */
+async function versionKey(exe) {
+  const v = ((await runQuiet(exe, ['--version'], 10000)).match(/(\d+)\.(\d+)\.(\d+)/) || []).slice(1);
+  return v.length ? v.map(n => n.padStart(6, '0')).join('.') : null;
+}
+
+/**
+ * codex.exe: из PATH, npm, приложения Codex (WindowsApps) и его папки %LOCALAPPDATA%\OpenAI\Codex\bin.
+ * Там лежат и старые версии, которые уже не знают новые модели, — берём самую свежую.
+ */
+async function findCodex() {
+  const list = [];
+  const add = p => { if (p && !list.some(x => x.toLowerCase() === p.toLowerCase()) && fs.existsSync(p)) list.push(p); };
+  (await runQuiet('where', ['codex'], 5000)).split(/\r?\n/).map(s => s.trim()).filter(s => /\.(exe|cmd)$/i.test(s)).forEach(add);
+  add(path.join(process.env.APPDATA || '', 'npm', 'codex.cmd'));
+  // приложение Codex из Microsoft Store: папку WindowsApps не просмотреть, но путь знает Get-AppxPackage
+  const appx = (await runQuiet('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    "(Get-AppxPackage -Name 'OpenAI.Codex' | Sort-Object Version -Descending | Select-Object -First 1).InstallLocation"], 20000)).trim();
+  if (appx) add(path.join(appx, 'app', 'resources', 'codex.exe'));
+  const bin = path.join(process.env.LOCALAPPDATA || '', 'OpenAI', 'Codex', 'bin');
+  add(path.join(bin, 'codex.exe'));
+  try { for (const d of fs.readdirSync(bin)) add(path.join(bin, d, 'codex.exe')); } catch {}
+  let best = null;
+  for (const exe of list) {
+    const v = await versionKey(exe);
+    if (v && (!best || v > best.v)) best = { exe, v };
+  }
+  return best ? best.exe : null;
+}
+
+// Пути к CLI агентов. Поиск Codex запускает несколько процессов — ищем в фоне и не чаще раза в 10 минут.
+const CLI_TTL = 600000;
+const cliCache = {};
+const cliPending = {};
+function refreshCli(engine) {
+  if (!cliPending[engine]) {
+    cliPending[engine] = (engine === 'codex' ? findCodex() : Promise.resolve().then(findClaude))
+      .catch(() => null)
+      .then(p => { cliCache[engine] = { at: Date.now(), path: p || null }; delete cliPending[engine]; return p || null; });
+  }
+  return cliPending[engine];
+}
+/** Последний известный путь сразу (для окна); устарел — обновится в фоне. */
+function cachedCli(engine) {
+  const c = cliCache[engine];
+  if (!c || Date.now() - c.at > CLI_TTL) refreshCli(engine);
+  return c ? c.path : null;
+}
+/** Путь к CLI агента (ждёт поиска, если пути ещё нет или он устарел; fresh — искать заново). */
+async function findCli(engine, fresh = false) {
+  const c = cliCache[engine];
+  if (!fresh && c && Date.now() - c.at < CLI_TTL) return c.path;
+  return refreshCli(engine);
+}
+
+/** CLI агента: вопрос идёт через stdin (так не ломаются кавычки и переносы строк). */
+function runCli(exe, args, input, ms) {
   return new Promise(resolve => {
     fs.mkdirSync(AI_CWD, { recursive: true });
     const isCmd = /\.cmd$/i.test(exe); // npm-обёртка запускается только через оболочку
@@ -154,8 +229,9 @@ function runClaude(exe, args, input, ms) {
       env: { ...process.env, CGH_MONITOR: '1', ELECTRON_RUN_AS_NODE: undefined },
       stdio: ['pipe', 'pipe', 'pipe'],
     };
-    // аргументы — только наши слова без пробелов (модель из списка), поэтому склеивать их безопасно
-    const child = isCmd ? spawn(`"${exe}" ${args.join(' ')}`, { ...opts, shell: true }) : spawn(exe, args, opts);
+    // через оболочку аргументы склеиваем сами, каждый в кавычках (в путях бывают пробелы)
+    const q = a => /^[\w.,=:-]+$/.test(a) ? a : `"${String(a).replace(/"/g, '')}"`;
+    const child = isCmd ? spawn(`"${exe}" ${args.map(q).join(' ')}`, { ...opts, shell: true }) : spawn(exe, args, opts);
     child.stdin.on('error', () => {});
     child.stdin.end(input);
     let out = '', err = '';
@@ -185,9 +261,12 @@ function newLines(oldText, newText) {
 }
 
 class Monitors {
-  constructor(cfg, save) {
+  /** opts.connected() — агенты из «Подключений»: [{id, connected}] (для выбора ИИ в режиме «авто»). */
+  constructor(cfg, save, opts = {}) {
     this.cfg = cfg;
     this.save = save;
+    this.connected = opts.connected || (() => []);
+    refreshCli('claude'); refreshCli('codex'); // заранее: форма сразу знает, какие ИИ есть
     if (!Array.isArray(cfg.monitors)) { cfg.monitors = []; save(); }
     this.timers = {};
     this.running = {};
@@ -202,7 +281,8 @@ class Monitors {
   publicConfigs() {
     return this.cfg.monitors.map(m => ({
       id: m.id, type: m.type, title: m.title, subtitle: m.subtitle, everyMin: m.everyMin,
-      url: m.url, mode: m.mode, match: m.match, selector: m.selector, prompt: m.prompt, model: m.model,
+      url: m.url, mode: m.mode, match: m.match, selector: m.selector, prompt: m.prompt,
+      engine: m.type === 'ai' ? m.engine || 'auto' : undefined, depth: m.type === 'ai' ? depthOf(m) : undefined,
       apps: m.apps, via: m.via,
     }));
   }
@@ -352,18 +432,41 @@ class Monitors {
     w.on('closed', () => { delete this.windows[id]; this.check(id); });
   }
 
-  // ───────── вопрос Claude ─────────
+  // ───────── вопрос ИИ (Claude Code или Codex) ─────────
+
+  /** Какие ИИ можно спросить: установлен ли CLI и подключён ли агент в «Подключениях». */
+  engines() {
+    const conn = new Set((this.connected() || []).filter(a => a.connected).map(a => a.id));
+    return ['claude', 'codex'].map(id => ({ id, title: ENGINE_NAME[id], found: !!cachedCli(id), connected: conn.has(id) }));
+  }
+
+  /** ИИ для монитора: выбранный в форме или (auto) подключённый и установленный. → {id, exe} | null */
+  async pickEngine(m) {
+    const want = m.engine && m.engine !== 'auto' ? m.engine : null;
+    if (want) return { id: want, exe: (await findCli(want)) || (await findCli(want, true)) };
+    const conn = new Set((this.connected() || []).filter(a => a.connected).map(a => a.id));
+    const list = [];
+    for (const id of ['claude', 'codex']) list.push({ id, exe: await findCli(id), connected: conn.has(id) });
+    if (!list.some(e => e.exe)) for (const e of list) e.exe = await findCli(e.id, true);
+    const best = list.find(e => e.exe && e.connected) || list.find(e => e.exe);
+    return best ? { id: best.id, exe: best.exe } : null;
+  }
 
   async checkAi(m) {
-    const exe = findClaude();
-    if (!exe) return { state: 'error', text: 'Не нашёл Claude Code на этом компьютере — установи Claude Code (claude.ai/download)' };
+    const eng = await this.pickEngine(m);
+    if (!eng || !eng.exe) {
+      return { state: 'error', text: eng
+        ? `Не нашёл ${ENGINE_NAME[eng.id]} на этом компьютере — установи его или выбери другой ИИ в настройках монитора`
+        : 'Не нашёл ни Claude Code, ни Codex на этом компьютере — установи один из них' };
+    }
+    const name = ENGINE_NAME[eng.id];
     const d = loadData(m.id);
     const fresh = d.prompt !== m.prompt;
     const prev = !fresh && d.last ? d.last : null;
     const today = new Date().toLocaleString('ru-RU', { dateStyle: 'long', timeStyle: 'short' });
     const prompt = [
-      'Ты — фоновый монитор в программе GameHelperAI. Человека рядом нет: не задавай вопросов, ничего не меняй,',
-      'только найди ответ (пользуйся WebSearch и WebFetch, проверяй свежие официальные источники).',
+      'Ты — фоновый монитор в программе GameHelperAI. Человека рядом нет: не задавай вопросов, ничего не меняй',
+      'и не запускай команды — только найди ответ поиском в интернете (открывай свежие официальные источники).',
       'Правила про отчёт статуса и команды cgh к тебе не относятся.',
       `Сейчас: ${today}.`,
       '',
@@ -379,33 +482,65 @@ class Monitors {
       '{"alert": true или false, "text": "главное по-русски, до 140 символов", "value": "короткий ключ найденного, например номер версии"}',
       'alert=true — только если сработало условие из задачи. Если условие не задано — когда появилось что-то новое по сравнению с прошлой проверкой.',
     ].join('\n');
-    const args = ['-p', '--output-format', 'json', '--no-session-persistence', '--model', m.model || 'sonnet',
-      '--tools', 'WebSearch,WebFetch', '--allowedTools', 'WebSearch,WebFetch', '--strict-mcp-config', '--setting-sources', 'project,local'];
-    const r = await runClaude(exe, args, prompt, 6 * 60000);
-    const env = pickJson(r.out) || {};
-    const resText = String(env.result || '');
-    if (/not logged in|\/login|invalid api key|authentication/i.test(resText + ' ' + r.err)) {
-      this.claudeExe = exe;
-      return { state: 'login', text: 'Claude Code не вошёл в аккаунт — нажми «Войти» (один раз)' };
+    const r = eng.id === 'codex' ? await this.askCodex(eng.exe, m, prompt) : await this.askClaude(eng.exe, m, prompt);
+    if (r.login) {
+      this.loginEngine = eng;
+      return { state: 'login', text: `${name} не вошёл в аккаунт — нажми «Войти» (один раз)` };
     }
-    if (env.is_error || r.code !== 0 && !resText) {
-      return { state: 'error', text: 'Claude не ответил: ' + cut(resText || r.err || 'код ' + r.code, 140) };
-    }
-    const ans = pickJson(resText);
-    if (!ans || typeof ans.alert !== 'boolean') return { state: 'error', text: 'Claude ответил не по формату: ' + cut(resText, 120) };
+    if (r.error) return { state: 'error', text: `${name} не ответил: ` + cut(r.error, 140) };
+    const ans = pickJson(r.text);
+    if (!ans || typeof ans.alert !== 'boolean') return { state: 'error', text: `${name} ответил не по формату: ` + cut(r.text, 120) };
     const value = cut(ans.value, 80);
     const text = cut(ans.text, 160) || (ans.alert ? 'Сработало' : 'Пока ничего нового');
     const seen = ans.alert && value && d.ackedValue === value && !fresh;
-    saveData(m.id, { prompt: m.prompt, ackedValue: fresh ? undefined : d.ackedValue, last: { at: Date.now(), alert: ans.alert, text, value } });
+    saveData(m.id, { prompt: m.prompt, ackedValue: fresh ? undefined : d.ackedValue, last: { at: Date.now(), alert: ans.alert, text, value, engine: eng.id } });
     if (seen) return { state: 'wait', text: text + ' (уже видел)' };
     return { state: ans.alert ? 'alert' : 'wait', text };
   }
 
-  /** Окно терминала с `claude auth login` — вход один раз, дальше проверки идут сами. */
-  loginClaude(id) {
-    const exe = this.claudeExe || findClaude();
-    if (!exe) return false;
-    spawn('cmd.exe', ['/c', `start "Claude Code login" cmd.exe /k ""${exe}" auth login"`],
+  /** claude -p только с поиском в интернете, без MCP и пользовательских правил. → {text} | {login} | {error} */
+  async askClaude(exe, m, prompt) {
+    const args = ['-p', '--output-format', 'json', '--no-session-persistence', '--model', CLAUDE_MODEL[depthOf(m)],
+      '--tools', 'WebSearch,WebFetch', '--allowedTools', 'WebSearch,WebFetch', '--strict-mcp-config', '--setting-sources', 'project,local'];
+    const r = await runCli(exe, args, prompt, 6 * 60000);
+    const env = pickJson(r.out) || {};
+    const text = String(env.result || '');
+    if (/not logged in|\/login|invalid api key|authentication/i.test(text + ' ' + r.err)) return { login: true };
+    if (env.is_error || r.code !== 0 && !text) return { error: text || r.err || 'код ' + r.code };
+    return { text };
+  }
+
+  /**
+   * codex exec --search: живой поиск в интернете, песочница только для чтения, без сохранения треда.
+   * --ignore-user-config — без MCP, notify и xhigh из config.toml пользователя (вход берётся из ~/.codex).
+   */
+  async askCodex(exe, m, prompt) {
+    fs.mkdirSync(AI_CWD, { recursive: true });
+    const outFile = path.join(AI_CWD, 'codex-' + safeId(m.id) + '.txt');
+    try { fs.unlinkSync(outFile); } catch {}
+    const args = ['--search', 'exec', '--ignore-user-config', '--ephemeral', '--skip-git-repo-check', '-s', 'read-only',
+      '--color', 'never', '-c', 'model_reasoning_effort=' + CODEX_EFFORT[depthOf(m)], '-o', outFile, '-'];
+    const r = await runCli(exe, args, prompt, 6 * 60000);
+    let text = '';
+    try { text = fs.readFileSync(outFile, 'utf8').trim(); fs.unlinkSync(outFile); } catch {}
+    if (text) return { text };
+    const all = r.err + '\n' + r.out;
+    if (/not logged in|codex login|401|unauthorized|please (log|sign) in/i.test(all)) return { login: true };
+    // последняя ошибка Codex: «ERROR: {"error":{"message":"…"}}» или просто строка с ERROR
+    const errs = all.split(/\r?\n/).filter(l => /\bERROR\b|^error:/i.test(l) && !/rmcp::|codex_models_manager/.test(l));
+    const last = errs.pop() || '';
+    const msg = (last.match(/"message"\s*:\s*"([^"]+)"/) || [])[1] || last.replace(/^.*?\bERROR\b:?\s*/i, '');
+    return { error: msg || (r.code === null ? 'дольше 6 минут' : 'код ' + r.code) };
+  }
+
+  /** Окно терминала со входом в ИИ (claude auth login / codex login) — один раз, дальше проверки идут сами. */
+  async loginAi(id) {
+    const m = this.find(id);
+    const eng = this.loginEngine && (!m || !m.engine || m.engine === 'auto' || m.engine === this.loginEngine.id)
+      ? this.loginEngine : m && await this.pickEngine(m);
+    if (!eng || !eng.exe) return false;
+    const cmd = eng.id === 'codex' ? 'login' : 'auth login';
+    spawn('cmd.exe', ['/c', `start "${ENGINE_NAME[eng.id]} login" cmd.exe /k ""${eng.exe}" ${cmd}"`],
       { detached: true, stdio: 'ignore', cwd: os.homedir(), windowsVerbatimArguments: true }).unref();
     return true;
   }
@@ -528,7 +663,7 @@ class Monitors {
   login(id, parent) {
     const m = this.find(id);
     if (!m) return;
-    if (m.type === 'ai') return this.loginClaude(id);
+    if (m.type === 'ai') return this.loginAi(id);
     if (m.type === 'page') return this.openPage(id, parent);
     const w = new BrowserWindow({
       width: 520, height: 760, title: 'Вход в Яндекс — GameHelperAI', autoHideMenuBar: true,
@@ -572,4 +707,4 @@ class Monitors {
   }
 }
 
-module.exports = { Monitors, loadAll, normalize, parseApps, findClaude, pickJson, newLines };
+module.exports = { Monitors, loadAll, normalize, parseApps, findClaude, findCodex, findCli, cachedCli, pickJson, newLines };

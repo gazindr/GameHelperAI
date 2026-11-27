@@ -41,6 +41,7 @@ cgh.onToast(p => {
   document.getElementById('project').textContent = p.project;
   document.getElementById('label').textContent = p.label;
   document.getElementById('text').textContent = p.text || '';
+  t.title = p.hint || '';
   total = p.status === 'done' ? 8000 : 14000;
   remaining = total;
   requestAnimationFrame(() => t.classList.add('in'));
