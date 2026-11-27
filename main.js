@@ -338,7 +338,8 @@ function createWindow() {
   win.on('moved', saveBounds);
   win.webContents.on('did-finish-load', () => win.webContents.send('state', publicState()));
   overlayOn = null;
-  win.on('show', () => { overlayOn = null; updateOverlay(); });
+  win.on('show', () => { overlayOn = null; updateOverlay(); if (updater) updater.checkSoon(); });
+  win.on('focus', () => { if (updater) updater.checkSoon(); }); // зашёл в программу — проверить обновление
 }
 
 function showWindow(focusKey) {
@@ -826,9 +827,11 @@ app.whenReady().then(async () => {
   bridge.start();
   updater = new Updater({
     onChange: () => { pushState(); updateTray(); },
+    // о новой версии говорим всегда — даже если окно открыто или уведомления о сессиях выключены
     onFound: version => notify({
+      force: true,
       status: 'done', label: 'Есть обновление', project: APP_NAME,
-      text: `Вышла версия ${version}. Открой программу и нажми «Обновить».`, projectKey: null,
+      text: `Вышла версия ${version}. Нажми, чтобы открыть программу, и «Обновить».`, projectKey: null,
     }),
     relaunch: () => {
       // после обновления окно показываем, даже если программа стартовала скрытой

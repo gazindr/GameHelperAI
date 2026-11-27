@@ -21,8 +21,9 @@ const ROOT = process.env.CGH_HOME || path.join(os.homedir(), '.claude-game-helpe
 const WORK_DIR = path.join(ROOT, 'update');
 const SKILL_DST = path.join(os.homedir(), '.claude', 'skills', 'game-status');
 
-const CHECK_EVERY_MS = 4 * 3600 * 1000;
-const FIRST_CHECK_MS = 15 * 1000;
+const CHECK_EVERY_MS = 3600 * 1000;     // фоновая проверка раз в час
+const FIRST_CHECK_MS = 3 * 1000;        // и сразу после запуска
+const ON_OPEN_MIN_GAP_MS = 10 * 60 * 1000; // при открытии окна — не чаще раза в 10 минут (лимит GitHub API)
 const UA = 'gamehelperai-updater';
 const LEGACY_NAMES = ['claude-game-helper']; // архивы старых версий
 
@@ -161,6 +162,13 @@ class Updater {
     if (!this.s.configured) return;
     setTimeout(() => this.check(), FIRST_CHECK_MS);
     this.timer = setInterval(() => this.check(), CHECK_EVERY_MS);
+  }
+
+  /** Открыли окно программы — проверить, если давно не проверяли. */
+  checkSoon() {
+    if (!this.s.configured || this.busy()) return;
+    if (Date.now() - (this.s.checkedAt || 0) < ON_OPEN_MIN_GAP_MS) return;
+    this.check();
   }
 
   busy() { return ['checking', 'downloading', 'installing'].includes(this.s.status); }

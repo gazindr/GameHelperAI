@@ -557,7 +557,7 @@ button { font: inherit; color: inherit; }
 .path { margin-top: 10px; font-size: 11.5px; color: var(--faint); overflow-wrap: anywhere; user-select: text; }
 
 /* ───────── telegram sheet ───────── */
-#btn-tg { position: relative; }
+#btn-tg, #btn-voice, #btn-agents { position: relative; } /* точка-статус в углу кнопки */
 .tg-dot { position: absolute; right: 5px; top: 5px; width: 7px; height: 7px; border-radius: 50%; background: var(--done); box-shadow: 0 0 0 2px var(--bg); }
 .tg-dot.warn { background: var(--needs); }
 .tg-dot[hidden] { display: none; }
