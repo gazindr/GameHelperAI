@@ -88,10 +88,25 @@ function ensureAppIcon() {
 
 // ───────────────────────── state ─────────────────────────
 
+/** Ссылка, которая открывает сессию в её программе: Claude (сессия), Codex (тред), Cursor (папка проекта). */
+function openLink(s, force = false) {
+  const agent = s.agent || 'claude';
+  if (agent === 'codex') return /^[0-9a-f-]{36}$/i.test(s.id || '') ? 'codex://threads/' + s.id : null;
+  if (agent === 'cursor') {
+    const p = String(s.projectPath || s.cwd || '').replace(/\\/g, '/');
+    return /^[A-Za-z]:\//.test(p) || p.startsWith('/') ? 'cursor://file/' + encodeURI(p) : null;
+  }
+  return claudeApp.deepLink(force ? claudeApp.desktopId(s.id, { force: true }) : s.desktopId);
+}
+const AGENT_NAME = { claude: 'Claude', codex: 'Codex', cursor: 'Cursor' };
+
 function refresh() {
   let sessions;
   try { sessions = store.loadSessions(); } catch { return; }
-  for (const s of sessions) { try { s.desktopId = claudeApp.desktopId(s.id); } catch {} }
+  for (const s of sessions) {
+    try { if ((s.agent || 'claude') === 'claude') s.desktopId = claudeApp.desktopId(s.id); } catch {}
+    try { s.openable = !!openLink(s); } catch {}
+  }
   model = store.buildModel(sessions, cfg);
   model.monitors = loadMonitors().sort((a, b) => (b.builtin ? 1 : 0) - (a.builtin ? 1 : 0) || String(a.title).localeCompare(b.title));
   const monAttention = model.monitors.some(m => m.state === 'login' || m.state === 'alert');
@@ -430,9 +445,10 @@ ipcMain.handle('action', async (e, a) => {
       if (a.path) shell.openPath(a.path.replace(/\//g, path.sep));
       break;
     case 'open-claude': {
-      // открыть эту сессию во вкладке Code приложения Claude
-      const link = claudeApp.deepLink(claudeApp.desktopId(a.id, { force: true }));
-      if (!link) return { ok: false, error: 'Эта сессия не найдена в приложении Claude' };
+      // открыть эту сессию в её программе (Claude / Codex / Cursor)
+      const s = R.loadSession(a.id);
+      const link = s && openLink(s, true);
+      if (!link) return { ok: false, error: `Эта сессия не найдена в приложении ${AGENT_NAME[(s && s.agent) || 'claude'] || 'агента'}` };
       await shell.openExternal(link);
       return { ok: true };
     }
@@ -456,12 +472,12 @@ ipcMain.handle('action', async (e, a) => {
       const what = String(s.text || '').trim();
       let link = null;
       if (a.tell) {
-        link = claudeApp.deepLink(claudeApp.desktopId(s.id, { force: true }));
-        if (!link) return { ok: false, error: 'Эта сессия не найдена в приложении Claude' };
+        link = openLink(s, true);
+        if (!link) return { ok: false, error: `Эта сессия не найдена в приложении ${AGENT_NAME[s.agent || 'claude'] || 'агента'}` };
         clipboard.writeText('Сделал');
       }
       R.setStatus(s, 'done', a.tell
-        ? 'Сделал — «Сделал» в буфере: вставь в Claude (Ctrl+V, Enter)'
+        ? `Сделал — «Сделал» в буфере: вставь в ${AGENT_NAME[s.agent || 'claude'] || 'чат'} (Ctrl+V, Enter)`
         : (what ? `Сделал: ${what}` : 'Сделал'), 'user');
       R.saveSession(s);
       markSeen([s.id]);

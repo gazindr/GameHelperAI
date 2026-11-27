@@ -89,6 +89,7 @@ function buildModel(sessions, cfg) {
       reply: (s.reply && s.reply.text) || '',
       action: !s.ended && s.status === 'needs' && s.action ? s.action : null,
       desktopId: s.desktopId || null,
+      openable: !!s.openable,
       agent: s.agent || 'claude',
       activity: s.status === 'working' && s.activity && !s.ended ? s.activity : null,
       updatedAt: s.updatedAt || 0,

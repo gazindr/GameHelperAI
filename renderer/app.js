@@ -8,6 +8,7 @@ const LABEL = {
   error: 'Ошибка',
   idle: 'Ожидает',
 };
+const AGENT_NAME = { claude: 'Claude', codex: 'Codex', cursor: 'Cursor' };
 const SHORT = { needs: 'Ждёт тебя', working: 'В работе', done: 'Готово', error: 'Ошибка', idle: 'Ожидает' };
 
 let state = null;
@@ -339,14 +340,17 @@ function details(p) {
     parts.push(`<div class="section-label">Задача</div><div class="prompt">${esc(sel.prompt)}</div>`);
   }
 
-  if (sel.status === 'needs' && !(sel.action && sel.action.type === 'upload')) {
-    // Claude попросил что-то сделать — отметить, что сделал (и при желании сразу сказать Claude)
+  const agentName = AGENT_NAME[sel.agent] || 'Claude';
+  // «Сделал» — только когда просили что-то сделать; на вопрос или выбор надо ответить в самом чате
+  const isQuestion = /^(Реши|Решить|Выбери|Ответь|Вопрос|Скажи|Подтверди|Нужно разрешение|Разреши)/i.test(sel.text || '') || /\?\s*$/.test(sel.text || '');
+  if (sel.status === 'needs' && !isQuestion && !(sel.action && sel.action.type === 'upload')) {
+    // агент попросил что-то сделать — отметить, что сделал (и при желании сразу сказать ему)
     parts.push(`
       <div class="todo">
-        <div class="todo-text"><b>Сделал, что просил Claude?</b>
-          <span>${sel.desktopId ? '«→ Claude» откроет сессию, «Сделал» уже будет в буфере: Ctrl+V и Enter' : 'Карточка перестанет ждать тебя'}</span></div>
+        <div class="todo-text"><b>Сделал, что просил ${esc(agentName)}?</b>
+          <span>${sel.openable ? `«→ ${esc(agentName)}» откроет ${sel.agent === 'cursor' ? 'проект' : 'сессию'}, «Сделал» уже будет в буфере: Ctrl+V и Enter` : 'Карточка перестанет ждать тебя'}</span></div>
         <div class="todo-actions">
-          ${sel.desktopId ? `<button class="btn" data-act="user-done" data-tell="1" data-id="${esc(sel.id)}">Сделал → Claude</button>` : ''}
+          ${sel.openable ? `<button class="btn" data-act="user-done" data-tell="1" data-id="${esc(sel.id)}">Сделал → ${esc(agentName)}</button>` : ''}
           <button class="btn go" data-act="user-done" data-id="${esc(sel.id)}">Сделал ✓</button>
         </div>
       </div>`);
@@ -355,9 +359,9 @@ function details(p) {
   const n = p.sessions.length;
   parts.push(`
     <div class="actions">
-      ${sel.desktopId ? `<button class="btn primary" data-act="open-claude" data-id="${esc(sel.id)}">
+      ${sel.openable ? `<button class="btn primary" data-act="open-claude" data-id="${esc(sel.id)}">
         <svg viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>
-        Открыть в Claude</button>` : ''}
+        Открыть в ${esc(agentName)}</button>` : ''}
       <button class="btn" data-act="open-folder">
         <svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
         Папка
