@@ -52,10 +52,12 @@ class Bridge {
       /Chrome\//.test(req.headers['user-agent'] || '') || req.url === '/ext/result';
     if (fromChrome) {
       this.lastSeenAt = Date.now();
+      const v = String(req.headers['x-cgh-ext-version'] || '');
+      if (/^\d+\.\d+\.\d+$/.test(v)) this.extVersion = v;
       if (this.h.seen) this.h.seen();
     }
 
-    if (req.method === 'GET' && req.url === '/ext/tasks') return send(200, { tasks: this.h.tasks() });
+    if (req.method === 'GET' && req.url === '/ext/tasks') return send(200, { tasks: this.h.tasks(), ext: { version: this.diskVersion() } });
     if (req.method === 'POST' && req.url === '/ext/result') {
       let body = '';
       req.on('data', c => { body += c; if (body.length > 100000) req.destroy(); });
@@ -69,8 +71,17 @@ class Bridge {
 
   connected() { return Date.now() - this.lastSeenAt < 3 * 60 * 1000; }
 
+  /** Версия расширения в папке программы (её привозит обновление). */
+  diskVersion() {
+    try { return JSON.parse(fs.readFileSync(path.join(EXT_DIR, 'manifest.json'), 'utf8')).version || ''; } catch { return ''; }
+  }
+
   publicState() {
-    return { connected: this.connected(), lastSeenAt: this.lastSeenAt, extDir: EXT_DIR };
+    const disk = this.diskVersion();
+    // старые версии (до 1.2.0) не присылают свою версию и не умеют обновляться сами
+    const running = this.extVersion || '';
+    const outdated = !!this.lastSeenAt && !!disk && running !== disk;
+    return { connected: this.connected(), lastSeenAt: this.lastSeenAt, extDir: EXT_DIR, extVersion: running, diskVersion: disk, outdated };
   }
 }
 

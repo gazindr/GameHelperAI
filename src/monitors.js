@@ -10,15 +10,7 @@ const YANDEX_PARTITION = 'persist:yandex';
 const CONSOLE_URL = 'https://games.yandex.ru/console/';
 const LOGIN_URL = 'https://passport.yandex.ru/auth?retpath=' + encodeURIComponent(CONSOLE_URL);
 
-const DEFAULT_MONITORS = [{
-  id: 'yandex-moderation',
-  type: 'yandex-moderation',
-  title: 'Модерация · Яндекс Игры',
-  subtitle: 'Почисти Планету',
-  apps: [{ id: 658412, account: 'daniel-gazin1' }, { id: 659117, account: 'kreizlandgames' }],
-  everyMin: 30,
-  enabled: true,
-}];
+const DEFAULT_MONITORS = []; // свои мониторы у каждого в config.json (monitors)
 
 const REASONS = {
   'ERROR.APP.MODERATION_SUBMISSIONS_LIMITED': 'лимит отправок',

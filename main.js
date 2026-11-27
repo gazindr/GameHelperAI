@@ -12,6 +12,8 @@ const { Telegram } = require('./src/telegram');
 const { Bridge } = require('./src/bridge');
 const claudeApp = require('./src/claudeapp');
 const { Updater } = require('./src/updater');
+const setup = require('./src/setup');
+const { Platforms } = require('./src/platforms');
 
 /** Открыть адрес именно в Chrome пользователя (а не в браузере по умолчанию). */
 function openInChrome(url) {
@@ -51,6 +53,8 @@ let telegram = null;
 let bridge = null;
 let bridgeWasConnected = false;
 let updater = null;
+let agents = []; // подключение к Claude Code / Codex / Cursor
+let platforms = null; // вход на площадки и автозагрузка билдов
 const toasts = [];
 
 const STATUS_LABEL = {
@@ -106,6 +110,8 @@ function publicState() {
     telegram: telegram ? telegram.publicState() : { configured: false },
     bridge: bridge ? bridge.publicState() : { connected: false },
     update: updater ? updater.publicState() : null,
+    agents,
+    platforms: platforms ? platforms.publicState() : [],
   };
 }
 
@@ -442,6 +448,26 @@ ipcMain.handle('action', async (e, a) => {
       }
       break;
     }
+    case 'user-done': {
+      // пользователь сделал то, что просил Claude → снимаем оранжевый.
+      // tell: ещё и открыть сессию в Claude со словом «Сделал» в буфере обмена, чтобы Claude продолжил.
+      const s = R.loadSession(a.id);
+      if (!s || s.status !== 'needs') return { ok: false };
+      const what = String(s.text || '').trim();
+      let link = null;
+      if (a.tell) {
+        link = claudeApp.deepLink(claudeApp.desktopId(s.id, { force: true }));
+        if (!link) return { ok: false, error: 'Эта сессия не найдена в приложении Claude' };
+        clipboard.writeText('Сделал');
+      }
+      R.setStatus(s, 'done', a.tell
+        ? 'Сделал — «Сделал» в буфере: вставь в Claude (Ctrl+V, Enter)'
+        : (what ? `Сделал: ${what}` : 'Сделал'), 'user');
+      R.saveSession(s);
+      markSeen([s.id]);
+      if (link) await shell.openExternal(link);
+      return { ok: true };
+    }
     case 'remove-session':
       store.removeSession(a.id); refresh();
       break;
@@ -483,6 +509,28 @@ ipcMain.handle('action', async (e, a) => {
     case 'chrome-open-folder':
       if (bridge) shell.openPath(bridge.publicState().extDir);
       return { ok: true };
+    case 'pf-set-url':
+      try { platforms.setUrl(a.id, a.url); return { ok: true }; } catch (e) { return { ok: false, error: e.message }; }
+    case 'pf-set-mode':
+      platforms.setMode(a.id, a.mode);
+      return { ok: true };
+    case 'pf-login':
+      try { platforms.openLogin(a.id, win); return { ok: true }; } catch (e) { return { ok: false, error: e.message }; }
+    case 'pf-check':
+      return platforms.check(a.id);
+    case 'agent-connect':
+    case 'agent-disconnect': {
+      try {
+        if (a.type === 'agent-connect') setup.connect(a.id); else setup.disconnect(a.id);
+        agents = setup.status();
+        pushState();
+        return { ok: true };
+      } catch (e) {
+        agents = setup.status();
+        pushState();
+        return { ok: false, error: e.message || String(e) };
+      }
+    }
     case 'update-check':
       if (updater) await updater.check(true);
       return { ok: true };
@@ -524,8 +572,21 @@ app.on('window-all-closed', e => { /* живём в трее */ });
 
 app.whenReady().then(async () => {
   ensureAppIcon();
+  if (!SCREENSHOT) {
+    // свежий репортёр в ~/.claude-game-helper/bin и тексты у подключённых агентов
+    try { setup.refresh(); } catch (e) { console.error('setup.refresh:', e.message); }
+    // собранная версия: ярлыки на рабочем столе и в «Пуске» при первом запуске
+    if (setup.IS_PACKAGED && !cfg.shortcutsDone) {
+      try { setup.setShortcuts(true); cfg.shortcutsDone = true; persist(); } catch (e) { console.error('ярлыки:', e.message); }
+    }
+  }
+  try { agents = setup.status(); } catch {}
   try { store.pruneOld(); } catch {}
   monitors = new Monitors(cfg, persist);
+  platforms = new Platforms(cfg, persist, () => pushState(), { openInChrome });
+  // «программа запущена» — для команды cgh.js upload
+  const alive = () => { try { R.writeJsonAtomic(R.ALIVE_FILE, { t: Date.now(), pid: process.pid }); } catch {} };
+  if (!SCREENSHOT) { alive(); setInterval(alive, 30000); platforms.start(); }
   telegram = new Telegram(cfg, persist, scheduleRefresh, statusSummary, telegramStillRelevant);
   runImport();
   refresh();
@@ -540,8 +601,8 @@ app.whenReady().then(async () => {
   monitors.start();
   telegram.start();
   bridge = new Bridge(cfg, persist, {
-    tasks: () => monitors.chromeTasks(),
-    result: body => { monitors.applyChromeResult(body); scheduleRefresh(); },
+    tasks: () => [...monitors.chromeTasks(), ...platforms.chromeTasks()],
+    result: body => { if (!platforms.applyChromeResult(body)) monitors.applyChromeResult(body); scheduleRefresh(); },
     seen: () => { if (!bridgeWasConnected) { bridgeWasConnected = true; scheduleRefresh(); } },
   });
   bridge.start();
@@ -564,7 +625,14 @@ app.whenReady().then(async () => {
     if (bridgeWasConnected && !bridge.connected()) { bridgeWasConnected = false; scheduleRefresh(); }
   }, 60000);
   createWindow();
-  if (!START_HIDDEN) win.once('ready-to-show', () => showWindow());
+  // ни один агент не подключён — сразу показать «Подключения»
+  const firstRun = !agents.some(x => x.connected);
+  if (!START_HIDDEN || firstRun) {
+    win.once('ready-to-show', () => {
+      showWindow();
+      if (firstRun) win.webContents.send('open-connections');
+    });
+  }
 });
 
 // Служебный режим: отрисовать окно и сохранить PNG (для проверки дизайна).
@@ -581,6 +649,16 @@ async function takeScreenshot(file) {
     if (p) win.webContents.send('focus-project', p.key);
     await new Promise(r => setTimeout(r, 900));
     fs.writeFileSync(file.replace(/\.png$/, '-expanded.png'), (await win.webContents.capturePage()).toPNG());
+  }
+  if (process.argv.includes('--platforms')) {
+    await win.webContents.executeJavaScript("document.getElementById('btn-pf').click()");
+    await new Promise(r => setTimeout(r, 700));
+    fs.writeFileSync(file.replace(/\.png$/, '-platforms.png'), (await win.webContents.capturePage()).toPNG());
+  }
+  if (process.argv.includes('--connections')) {
+    win.webContents.send('open-connections');
+    await new Promise(r => setTimeout(r, 700));
+    fs.writeFileSync(file.replace(/\.png$/, '-connections.png'), (await win.webContents.capturePage()).toPNG());
   }
   if (process.argv.includes('--toast')) {
     notifyForce();

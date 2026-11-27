@@ -2,12 +2,13 @@
 /*
  * GameHelperAI — репортёр статуса сессий Claude Code.
  *
- *   node cgh.js hook                      — вызывается хуками Claude Code (JSON на stdin)
+ *   node cgh.js hook [--agent codex|cursor] — вызывается хуками Claude Code / Codex / Cursor (JSON на stdin)
  *   node cgh.js set <status> "<текст>"    — Claude сам сообщает статус (скилл game-status)
  *        status: needs | done | working | error | idle
  *        опции:  --session <id>  --cwd <path>
  *                --answer "<короткий ответ пользователю, 1–3 предложения>"
  *                --upload "<площадка>" [--build <папка билда>]  — билд готов, его надо загрузить
+ *   node cgh.js upload <площадка> "<билд>" — загрузить билд в черновик (делает программа)
  *   node cgh.js list                      — показать все сессии (отладка)
  *
  * Состояние хранится в ~/.claude-game-helper/sessions/<session>.json,
@@ -203,7 +204,10 @@ function toolActivity(name, input) {
   const base = f => (f ? String(f).replace(/\\/g, '/').split('/').pop() : '');
   switch (name) {
     case 'Edit': case 'MultiEdit': case 'Write': return 'Правит ' + base(input.file_path);
-    case 'Read': return 'Читает ' + base(input.file_path);
+    case 'Read': return 'Читает ' + base(input.file_path || input.path);
+    case 'Shell': return 'Команда: ' + clean(input.command, 60);
+    case 'Delete': return 'Удаляет ' + base(input.file_path || input.path);
+    case 'apply_patch': return 'Правит файлы';
     case 'Bash': case 'PowerShell': return 'Команда: ' + clean(input.description || input.command, 60);
     case 'Grep': case 'Glob': return 'Ищет в коде';
     case 'Agent': case 'Task': return 'Агент: ' + clean(input.description, 50);
@@ -222,12 +226,53 @@ function writeEnvFile(sessionId) {
   try { fs.appendFileSync(envFile, `export CGH_SESSION_ID="${safeId(sessionId)}"\n`); } catch {}
 }
 
+// ───────────── Codex и Cursor → события в стиле Claude Code ─────────────
+const CURSOR_EVENTS = {
+  sessionStart: 'SessionStart', beforeSubmitPrompt: 'UserPromptSubmit', postToolUse: 'PostToolUse',
+  afterAgentResponse: 'AgentResponse', stop: 'Stop', sessionEnd: 'SessionEnd',
+};
+
+/** Путь из Cursor вида "/c:/Users/..." → "c:/Users/..." */
+function fixWinPath(p) {
+  const s = String(p || '');
+  return /^\/[a-zA-Z]:[\\/]/.test(s) ? s.slice(1) : s;
+}
+
+function normalizeHook(input, agent) {
+  input = input || {};
+  if (agent === 'cursor') {
+    const roots = Array.isArray(input.workspace_roots) ? input.workspace_roots : [];
+    const out = {
+      ...input,
+      agent,
+      hook_event_name: CURSOR_EVENTS[input.hook_event_name] || input.hook_event_name,
+      session_id: input.conversation_id || input.session_id,
+      cwd: fixWinPath(input.cwd || roots[0] || process.env.CURSOR_PROJECT_DIR || ''),
+    };
+    if (out.hook_event_name === 'AgentResponse') out.text = input.text;
+    if (out.hook_event_name === 'Stop') out.stop_status = input.status;
+    return out;
+  }
+  if (agent === 'codex') {
+    const out = { ...input, agent };
+    if (input.hook_event_name === 'PermissionRequest') {
+      const ti = input.tool_input || {};
+      out.hook_event_name = 'Notification';
+      out.notification_type = 'permission_prompt';
+      out.message = ti.description || ti.command || input.tool_name || '';
+    }
+    return out;
+  }
+  return input;
+}
+
 function handleHook(input) {
   const ev = input.hook_event_name;
   const id = input.session_id;
   if (!ev || !id) return;
   if (isIgnoredCwd(input.cwd)) return;
   let rec = loadSession(id) || newSession(id, input.cwd);
+  if (input.agent) rec.agent = input.agent;
   if (input.cwd && !rec.cwd) Object.assign(rec, projectInfo(input.cwd), { cwd: input.cwd });
   if (input.transcript_path) rec.transcript = input.transcript_path;
   const now = Date.now();
@@ -297,15 +342,26 @@ function handleHook(input) {
       const claudeReported = rec.source === 'claude' && rec.updatedAt >= (rec.turnStartedAt || 0);
       const entries = readTail(input.transcript_path, 600 * 1024);
       refreshTitle(entries);
-      const text = input.last_assistant_message || lastAssistantText(null, entries);
+      const text = input.last_assistant_message || rec.pendingReply || lastAssistantText(null, entries);
+      delete rec.pendingReply;
       if (text) rec.reply = { text: cleanAnswer(text), t: now };
       // короткий ответ из прошлого хода к этому ответу уже не относится
       if (rec.answer && rec.answer.t < (rec.turnStartedAt || 0)) delete rec.answer;
-      if (!claudeReported) {
+      if (input.stop_status === 'error') {
+        setStatus(rec, 'error', 'Агент остановился с ошибкой', 'hook-stop');
+        rec.action = null;
+      } else if (input.stop_status === 'aborted' && !claudeReported) {
+        setStatus(rec, 'idle', 'Остановлено', 'hook-stop');
+        rec.action = null;
+      } else if (!claudeReported) {
         const s = summarizeFinal(text);
         setStatus(rec, s.status, s.text, 'hook-stop');
         rec.action = null;
       }
+      break;
+    }
+    case 'AgentResponse': {
+      if (input.text) rec.pendingReply = String(input.text);
       break;
     }
     case 'SessionEnd': {
@@ -324,7 +380,7 @@ function handleHook(input) {
 
 function parseArgs(argv) {
   const opts = {}; const rest = [];
-  const keys = { '--session': 'session', '--cwd': 'cwd', '--answer': 'answer', '--upload': 'upload', '--build': 'build' };
+  const keys = { '--session': 'session', '--cwd': 'cwd', '--answer': 'answer', '--upload': 'upload', '--build': 'build', '--game': 'game', '--wait': 'wait' };
   for (let i = 0; i < argv.length; i++) {
     if (keys[argv[i]]) opts[keys[argv[i]]] = argv[++i];
     else rest.push(argv[i]);
@@ -373,6 +429,57 @@ function cmdSet(argv) {
     : null;
   saveSession(rec);
   console.log(`ok · ${rec.project} → ${status}`);
+}
+
+// ───────────────────────── upload mode ─────────────────────────
+// Автозагрузка билда в черновик площадки — её делает программа GameHelperAI под своим входом.
+//   node cgh.js upload <yandex|crazygames|poki|playgama|mcplay> "<архив или папка билда>" [--game <id или ссылка>] [--wait <сек>]
+// Печатает результат и завершается с кодом 0 (загружено) или 1 (не вышло — загрузить вручную).
+const UPLOADS_DIR = path.join(ROOT, 'uploads');
+const ALIVE_FILE = path.join(ROOT, 'app-alive.json');
+
+function sleepSync(ms) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
+
+function cmdUpload(argv) {
+  const { opts, rest } = parseArgs(argv);
+  const [platform, build] = rest;
+  const fail = msg => { console.log('НЕ ЗАГРУЖЕНО: ' + msg); process.exit(1); };
+  if (!platform || !build) fail('нужно: cgh.js upload <площадка> "<билд>"');
+  const alive = readJson(ALIVE_FILE);
+  if (!alive || Date.now() - alive.t > 90 * 1000) fail('программа GameHelperAI не запущена');
+  const buildPath = path.resolve(build);
+  if (!fs.existsSync(buildPath)) fail('нет файла билда ' + buildPath);
+
+  const rec = findCurrentSession(opts);
+  const job = {
+    id: Date.now().toString(36) + '-' + crypto.randomBytes(3).toString('hex'),
+    platform: String(platform).toLowerCase(), build: buildPath, game: opts.game || '',
+    session: rec.id, cwd: opts.cwd || process.cwd(), state: 'queued', createdAt: Date.now(),
+  };
+  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+  const file = path.join(UPLOADS_DIR, job.id + '.json');
+  writeJsonAtomic(file, job);
+  setStatus(rec, 'working', `Загружаю билд: ${job.platform}`, 'claude');
+  saveSession(rec);
+
+  const until = Date.now() + (Number(opts.wait) || 1200) * 1000;
+  let last = '';
+  for (;;) {
+    sleepSync(2000);
+    const j = readJson(file) || job;
+    if (j.progress && j.progress !== last) { last = j.progress; console.log('… ' + j.progress); }
+    if (j.state === 'done') {
+      const r = j.result || {};
+      console.log('ЗАГРУЖЕНО в черновик: ' + job.platform + (r.version ? ', версия ' + r.version : '') + (r.url ? ' — ' + r.url : ''));
+      process.exit(0);
+    }
+    if (j.state === 'failed') fail(j.error || 'неизвестная ошибка');
+    if (Date.now() > until) {
+      j.state = 'failed'; j.error = 'не дождался конца загрузки'; j.finishedAt = Date.now();
+      try { writeJsonAtomic(file, j); } catch {}
+      fail('не дождался конца загрузки');
+    }
+  }
 }
 
 // ───────────────────────── monitor mode ─────────────────────────
@@ -427,13 +534,26 @@ function main() {
       let raw = '';
       try { raw = fs.readFileSync(0, 'utf8'); } catch {}
       if (raw.charCodeAt(0) === 0xfeff) raw = raw.slice(1);
-      handleHook(JSON.parse(raw || '{}'));
+      const ai = argv.indexOf('--agent');
+      const agent = ai >= 0 ? argv[ai + 1] : '';
+      const input = normalizeHook(JSON.parse(raw || '{}'), agent);
+      // Cursor ждёт ответ на beforeSubmitPrompt; печатаем до записи, чтобы не задерживать
+      if (agent === 'cursor' && input.hook_event_name === 'UserPromptSubmit') process.stdout.write('{"continue":true}');
+      // у Cursor нет файла общих правил — правило GameHelperAI добавляем в контекст новой сессии
+      if (agent === 'cursor' && input.hook_event_name === 'SessionStart') {
+        let rules = '';
+        try { rules = fs.readFileSync(path.join(__dirname, 'instructions.md'), 'utf8'); } catch {}
+        if (rules) process.stdout.write(JSON.stringify({ additional_context: rules }));
+      }
+      handleHook(input);
     } catch (e) {
       try { ensureDir(); fs.appendFileSync(path.join(ROOT, 'reporter-errors.log'), new Date().toISOString() + ' ' + (e && e.stack || e) + '\n'); } catch {}
     }
     process.exit(0);
   } else if (mode === 'set') {
     cmdSet(argv);
+  } else if (mode === 'upload') {
+    cmdUpload(argv);
   } else if (mode === 'monitor') {
     cmdMonitor(argv);
   } else if (mode === 'list') {
@@ -446,6 +566,6 @@ function main() {
 if (require.main === module) main();
 
 module.exports = {
-  ROOT, SESS_DIR, MON_DIR, projectInfo, isIgnoredCwd, clean, cleanAnswer, summarizeFinal, readTail, entryText,
-  sessionTitle, lastAssistantText, loadSession, saveSession, newSession, setStatus, writeMonitor, readJson,
+  ROOT, SESS_DIR, MON_DIR, normalizeHook, handleHook, projectInfo, isIgnoredCwd, clean, cleanAnswer, summarizeFinal, readTail, entryText,
+  sessionTitle, lastAssistantText, loadSession, writeJsonAtomic, UPLOADS_DIR, ALIVE_FILE, saveSession, newSession, setStatus, writeMonitor, readJson,
 };

@@ -37,9 +37,12 @@ try { sh('git', ['rev-parse', '--is-inside-work-tree']); } catch { fail('Пап�
 try { sh('gh', ['auth', 'status']); } catch { fail('gh не авторизован: выполни gh auth login'); }
 if (sh('git', ['tag', '--list', tag])) fail(`Тег ${tag} уже есть`);
 
+const lock = path.join(APP_DIR, 'package-lock.json');
+const saved = [[PKG_FILE, fs.readFileSync(PKG_FILE, 'utf8')]];
+if (fs.existsSync(lock)) saved.push([lock, fs.readFileSync(lock, 'utf8')]);
+
 pkg.version = next;
 fs.writeFileSync(PKG_FILE, JSON.stringify(pkg, null, 2) + '\n');
-const lock = path.join(APP_DIR, 'package-lock.json');
 if (fs.existsSync(lock)) {
   const l = JSON.parse(fs.readFileSync(lock, 'utf8'));
   l.version = next;
@@ -48,10 +51,33 @@ if (fs.existsSync(lock)) {
 }
 
 const run = (cmd, args) => execFileSync(cmd, args, { cwd: APP_DIR, stdio: 'inherit' });
+
+// Установщик собираем до коммита: если сборка упала, ничего не опубликовано и версия возвращается назад.
+const SETUP = path.join(APP_DIR, 'dist', 'GameHelperAI-Setup.exe');
+try {
+  run(process.execPath, [path.join(__dirname, 'build.js')]);
+  if (!fs.existsSync(SETUP)) throw new Error('нет ' + SETUP);
+} catch (e) {
+  for (const [f, text] of saved) fs.writeFileSync(f, text);
+  fail(`Установщик не собрался, релиз не выпущен (версия осталась ${saved[0][1].match(/"version":\s*"([^"]+)"/)[1]}): ${e.message}`);
+}
+
 run('git', ['add', '-A']);
 run('git', ['commit', '-m', `Версия ${next}` + (notes ? `\n\n${notes}` : '')]);
 run('git', ['tag', tag]);
 run('git', ['push', 'origin', 'HEAD']);
 run('git', ['push', 'origin', tag]);
-run('gh', ['release', 'create', tag, '--repo', repo, '--title', `Версия ${next}`, '--notes', notes || `Версия ${next}`]);
+// К релизу прикладываем ТОЛЬКО Setup.exe. Zip прикладывать нельзя: автообновление берёт
+// первый .zip из релиза как исходники программы, а GameHelperAI-win-x64.zip — это сборка с Electron.
+const title = `Версия ${next}`;
+try {
+  run('gh', ['release', 'create', tag, `${SETUP}#GameHelperAI-Setup.exe (установщик для Windows)`,
+    '--repo', repo, '--title', title, '--notes', notes || title]);
+} catch {
+  fail(`Тег ${tag} уже на GitHub, но релиз не создался. Повтори вручную:\n` +
+    `  gh release create ${tag} "${SETUP}" --repo ${repo} --title "${title}" --notes "${notes || title}"\n` +
+    `(если релиз создался без файла: gh release upload ${tag} "${SETUP}" --repo ${repo})`);
+}
 console.log(`\n✓ Выпущена версия ${next}. Программы у пользователей увидят её в течение нескольких часов (или сразу по «Проверить» в настройках).`);
+console.log(`  Ссылка для новых людей: https://github.com/${repo}/releases/latest`);
+console.log(`  Прямая загрузка:       https://github.com/${repo}/releases/latest/download/GameHelperAI-Setup.exe`);

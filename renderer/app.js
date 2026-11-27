@@ -238,6 +238,8 @@ function cardInner(p) {
   else if (p.title) {
     meta.push(`<span class="stitle">${esc(p.title)}</span>`);
   }
+  const ag = [...new Set(p.sessions.map(s => s.agent).filter(a => a && a !== 'claude'))];
+  for (const a of ag) meta.push(`<span class="agent-pill">${a === 'codex' ? 'Codex' : a === 'cursor' ? 'Cursor' : esc(a)}</span>`);
   if (p.muted) meta.push('<span class="muted-ico" title="Уведомления выключены"><svg viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-9.3-5M6 8c0 7-3 9-3 9h13M13.7 21a2 2 0 0 1-3.4 0M3 3l18 18"/></svg></span>');
   if (sessionsCount > 1) {
     meta.push(`<span class="count">${sessionsCount} ${plural(sessionsCount, 'сессия', 'сессии', 'сессий')}</span>`);
@@ -337,6 +339,19 @@ function details(p) {
     parts.push(`<div class="section-label">Задача</div><div class="prompt">${esc(sel.prompt)}</div>`);
   }
 
+  if (sel.status === 'needs' && !(sel.action && sel.action.type === 'upload')) {
+    // Claude попросил что-то сделать — отметить, что сделал (и при желании сразу сказать Claude)
+    parts.push(`
+      <div class="todo">
+        <div class="todo-text"><b>Сделал, что просил Claude?</b>
+          <span>${sel.desktopId ? '«→ Claude» откроет сессию, «Сделал» уже будет в буфере: Ctrl+V и Enter' : 'Карточка перестанет ждать тебя'}</span></div>
+        <div class="todo-actions">
+          ${sel.desktopId ? `<button class="btn" data-act="user-done" data-tell="1" data-id="${esc(sel.id)}">Сделал → Claude</button>` : ''}
+          <button class="btn go" data-act="user-done" data-id="${esc(sel.id)}">Сделал ✓</button>
+        </div>
+      </div>`);
+  }
+
   const n = p.sessions.length;
   parts.push(`
     <div class="actions">
@@ -416,6 +431,8 @@ $('list').addEventListener('click', e => {
     cgh.action({ type: 'open-claude', id: actEl.dataset.id }).then(r => { if (r && r.ok === false) alert(r.error); });
   } else if (act === 'upload-done') {
     cgh.action({ type: 'upload-done', id: actEl.dataset.id });
+  } else if (act === 'user-done') {
+    cgh.action({ type: 'user-done', id: actEl.dataset.id, tell: !!actEl.dataset.tell }).then(r => { if (r && r.error) alert(r.error); });
   } else if (act === 'open-build') {
     cgh.action({ type: 'open-folder', path: actEl.dataset.path });
   } else if (act === 'more') {
@@ -640,7 +657,164 @@ document.addEventListener('click', e => {
   if (act === 'notes') { upNotes = !upNotes; upHtml = ''; renderUpdate(); }
 });
 
-cgh.onState(s => { state = s; render(); renderTelegram(); renderChromeSheet(); renderUpdate(); });
+// ───────── площадки: вход и автозагрузка ─────────
+let pfHtml = '';
+let pfMsg = {}; // id → { ok, text }
+const PF_STATE = { ok: 'вход есть', login: 'нужен вход', checking: 'проверяю…', error: 'ошибка' };
+
+function renderPlatforms() {
+  const list = (state && state.platforms) || [];
+  if ($('pf-sheet').hidden) return;
+  const focused = document.activeElement && document.activeElement.dataset && document.activeElement.dataset.pfurl;
+  if (focused) return; // не перерисовываем, пока пользователь вводит адрес
+  const rows = list.map(p => {
+    const l = p.login || {};
+    const st = l.state ? `<span class="pf-st s-${esc(l.state)}">${esc(PF_STATE[l.state] || l.state)}</span>` : '<span class="pf-st">не проверено</span>';
+    const up = p.upload && p.upload.ready
+      ? '<span class="pf-up on">автозагрузка</span>'
+      : '<span class="pf-up" title="Рецепт загрузки для этой площадки ещё не настроен: билд пока загружаешь ты, программа напомнит">загрузка вручную</span>';
+    const m = pfMsg[p.id];
+    return `
+      <div class="pf-row" data-id="${esc(p.id)}">
+        <div class="pf-head">
+          <span class="pf-name">${esc(p.title)}</span>${st}${up}
+        </div>
+        <input class="pf-url" data-pfurl="1" value="${esc(p.url)}" placeholder="Адрес кабинета, https://…" spellcheck="false">
+        <div class="pf-actions">
+          <div class="seg">
+            <button class="${p.mode === 'app' ? 'on' : ''}" data-pf="mode" data-mode="app" title="Вход в окне программы — отдельно от браузера">В программе</button>
+            <button class="${p.mode === 'chrome' ? 'on' : ''}" data-pf="mode" data-mode="chrome" title="Твой вход в Chrome через расширение-мост">Через Chrome</button>
+          </div>
+          <button class="btn small-plain" data-pf="login" ${p.url ? '' : 'disabled'}>Войти</button>
+          <button class="btn small-plain" data-pf="check" ${p.url ? '' : 'disabled'}>Проверить</button>
+        </div>
+        ${l.text && l.state !== 'ok' ? `<div class="pf-note">${esc(l.text)}${l.checkedAt ? ' · ' + esc(abs(l.checkedAt)) : ''}</div>` : ''}
+        ${m ? `<div class="${m.ok ? 'ok-line' : 'err'}">${esc(m.text)}</div>` : ''}
+      </div>`;
+  }).join('');
+  const anyChrome = list.some(p => p.mode === 'chrome');
+  const html = `
+    <p class="hint" style="margin-top:0">Войди в кабинеты один раз. Ключи входа остаются в программе или в твоём Chrome —
+      Claude их не видит: он только просит программу загрузить билд в <b>черновик</b>. На модерацию отправляешь ты.
+      Если загрузить не вышло, задача появится в «Ждут тебя».</p>
+    <div class="pf-list">${rows}</div>
+    ${anyChrome || (state.bridge || {}).lastSeenAt ? chromeHint() : ''}`;
+  if (html !== pfHtml) { $('pf-body').innerHTML = html; pfHtml = html; }
+}
+
+function chromeHint() {
+  const b = (state && state.bridge) || {};
+  if (!b.lastSeenAt) return `<div class="hint">«Через Chrome» работает через расширение-мост в твоём Chrome — его нужно один раз
+    установить: <a href="#" data-pf="chrome-setup">как установить</a>.</div>`;
+  if (b.outdated) return `<div class="hint warn-hint">Расширение в Chrome старой версии${b.extVersion ? " (" + esc(b.extVersion) + ")" : ""}, в программе уже ${esc(b.diskVersion)}.
+    Открой chrome://extensions и один раз нажми ⟳ у «GameHelperAI — мост» — дальше оно будет обновляться само.</div>`;
+  return `<div class="hint">Расширение-мост на связи${b.extVersion ? ' (версия ' + esc(b.extVersion) + ')' : ''}, обновляется само вместе с программой.</div>`;
+}
+
+function openPlatforms() { pfMsg = {}; pfHtml = ''; $('pf-sheet').hidden = false; renderPlatforms(); }
+function closePlatforms() { $('pf-sheet').hidden = true; }
+$('btn-pf').addEventListener('click', openPlatforms);
+$('pf-close').addEventListener('click', closePlatforms);
+$('pf-sheet').addEventListener('click', e => { if (e.target === $('pf-sheet')) closePlatforms(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closePlatforms(); });
+
+async function savePfUrl(inp) {
+  const id = inp.closest('.pf-row').dataset.id;
+  const p = ((state && state.platforms) || []).find(x => x.id === id);
+  if (!p || p.url === inp.value.trim()) return;
+  const r = await cgh.action({ type: 'pf-set-url', id, url: inp.value });
+  pfMsg[id] = r && r.ok ? { ok: true, text: 'Адрес сохранён' } : { ok: false, text: (r && r.error) || 'Не получилось' };
+  inp.blur(); pfHtml = ''; renderPlatforms();
+}
+$('pf-body').addEventListener('change', e => { if (e.target.dataset.pfurl) savePfUrl(e.target); });
+$('pf-body').addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.dataset.pfurl) savePfUrl(e.target); });
+$('pf-body').addEventListener('click', async e => {
+  const b = e.target.closest('[data-pf]');
+  if (!b) return;
+  const id = b.closest('.pf-row').dataset.id;
+  const act = b.dataset.pf;
+  if (act === 'chrome-setup') { e.preventDefault(); closePlatforms(); return openChromeSheet(); }
+  if (act === 'mode') return cgh.action({ type: 'pf-set-mode', id, mode: b.dataset.mode });
+  if (act === 'login') {
+    const r = await cgh.action({ type: 'pf-login', id });
+    if (r && r.ok === false) { pfMsg[id] = { ok: false, text: r.error }; pfHtml = ''; renderPlatforms(); }
+    return;
+  }
+  if (act === 'check') {
+    b.disabled = true;
+    delete pfMsg[id];
+    await cgh.action({ type: 'pf-check', id });
+  }
+});
+
+// ───────── подключения: Claude Code / Codex / Cursor ─────────
+let agHtml = '';
+let agMsg = {}; // id → { ok, text }
+const AG_ICON = {
+  claude: '<svg viewBox="0 0 24 24"><path d="M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6 5.6 18.4"/></svg>',
+  codex: '<svg viewBox="0 0 24 24"><path d="M8 9l-3 3 3 3M16 9l3 3-3 3M13.5 6l-3 12"/></svg>',
+  cursor: '<svg viewBox="0 0 24 24"><path d="M5 3l14 8-6 2-3 6z"/></svg>',
+};
+
+function renderAgents() {
+  const list = (state && state.agents) || [];
+  const anyOn = list.some(a => a.connected);
+  $('agents-dot').hidden = anyOn || !list.some(a => a.installed);
+  if ($('agents-sheet').hidden) return;
+  const rows = list.map(a => {
+    const m = agMsg[a.id];
+    const st = a.connected ? '<span class="ag-st on">подключён</span>'
+      : a.installed ? '<span class="ag-st">не подключён</span>' : '<span class="ag-st off">не установлен</span>';
+    const btn = a.connected
+      ? `<button class="btn ghost danger" data-ag="disconnect" data-id="${esc(a.id)}">Отключить</button>`
+      : `<button class="btn ${a.installed ? 'primary' : ''}" data-ag="connect" data-id="${esc(a.id)}">Подключить</button>`;
+    return `
+      <div class="ag-row${a.connected ? ' on' : ''}">
+        <div class="ag-ico">${AG_ICON[a.id] || ''}</div>
+        <div class="ag-body">
+          <div class="ag-name">${esc(a.title)} ${st}</div>
+          ${a.connected && a.note ? `<div class="ag-note">${esc(a.note)}</div>` : ''}
+          ${m ? `<div class="${m.ok ? 'ok-line' : 'err'}">${esc(m.text)}</div>` : ''}
+        </div>
+        ${btn}
+      </div>`;
+  }).join('');
+  const html = `
+    ${anyOn ? '' : '<p class="hint" style="margin-top:0">Подключи агента, в котором работаешь, — и его сессии появятся в списке со своими огоньками.</p>'}
+    <div class="ag-list">${rows}</div>
+    <div class="hint">Подключение добавляет агенту хуки (статусы ставятся сами), короткое правило «в конце хода сообщай статус»
+      и скилл game-status. «Отключить» убирает только это, чужие настройки не трогаются.</div>`;
+  if (html !== agHtml) { $('agents-body').innerHTML = html; agHtml = html; }
+}
+
+function openAgents() { agMsg = {}; agHtml = ''; $('agents-sheet').hidden = false; renderAgents(); }
+function closeAgents() { $('agents-sheet').hidden = true; }
+$('btn-agents').addEventListener('click', openAgents);
+$('agents-close').addEventListener('click', closeAgents);
+$('agents-sheet').addEventListener('click', e => { if (e.target === $('agents-sheet')) closeAgents(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeAgents(); });
+$('agents-body').addEventListener('click', async e => {
+  const b = e.target.closest('[data-ag]');
+  if (!b) return;
+  const id = b.dataset.id, act = b.dataset.ag;
+  b.disabled = true;
+  const r = await cgh.action({ type: act === 'connect' ? 'agent-connect' : 'agent-disconnect', id });
+  agMsg[id] = r && r.ok
+    ? { ok: true, text: act === 'connect' ? 'Готово. Новые сессии появятся в списке.' : 'Отключён.' }
+    : { ok: false, text: (r && r.error) || 'Не получилось' };
+  agHtml = ''; renderAgents();
+});
+if (cgh.onOpenConnections) cgh.onOpenConnections(openAgents);
+// первый запуск: ни один агент не подключён, а какой-то установлен — показать «Подключения» один раз
+let agentsAutoOpened = false;
+function autoOpenAgents() {
+  const list = (state && state.agents) || [];
+  if (agentsAutoOpened || !list.length) return;
+  agentsAutoOpened = true;
+  if (!list.some(a => a.connected) && list.some(a => a.installed)) openAgents();
+}
+
+cgh.onState(s => { state = s; render(); renderTelegram(); renderChromeSheet(); renderUpdate(); renderAgents(); renderPlatforms(); autoOpenAgents(); });
 cgh.onFocusProject(key => {
   filter = null;
   expanded.add(key);
@@ -654,5 +828,5 @@ cgh.onFocusProject(key => {
     if (p && p.unseen) cgh.action({ type: 'mark-seen', ids: p.sessions.map(s => s.id) });
   }
 });
-cgh.getState().then(s => { if (s) { state = s; render(); renderTelegram(); renderUpdate(); } });
+cgh.getState().then(s => { if (s) { state = s; render(); renderTelegram(); renderUpdate(); renderAgents(); autoOpenAgents(); } });
 setInterval(updateTimes, 20000);

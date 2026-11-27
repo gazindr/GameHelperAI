@@ -64,14 +64,43 @@ Claude Code ──хуки──▶ reporter/cgh.js ──▶ ~/.claude-game-hel
 npm run release -- patch "Что нового"   # 1.0.0 → 1.0.1; ещё бывают minor, major или точная 1.2.3
 ```
 
+Релиз сначала собирает установщик (`npm run build`). Если сборка упала, ничего не публикуется и версия
+возвращается назад. Потом коммит, тег, push и GitHub Release с приложенным `GameHelperAI-Setup.exe`.
+Zip-сборку к релизу не прикладываем: автообновление берёт `.zip` из релиза как исходники.
+
+**Дать программу другому человеку** — одна ссылка:
+<https://github.com/gazindr/GameHelperAI/releases/latest> (или сразу файл:
+<https://github.com/gazindr/GameHelperAI/releases/latest/download/GameHelperAI-Setup.exe>).
+Установщик не подписан, поэтому Windows покажет «Система Windows защитила ваш компьютер» →
+«Подробнее» → «Выполнить в любом случае».
+
 ## Команды
 
 ```powershell
 npm start                    # запустить вручную (или ярлык «GameHelperAI»)
-npm run setup                # переустановить хуки, скилл, правило в CLAUDE.md и ярлыки
+npm run setup                # переустановить хуки, скилл, правило и ярлыки (Claude Code + уже подключённые)
+npm run setup -- --agents claude,codex,cursor   # подключить конкретных агентов
 npm run uninstall-hooks      # убрать всё это обратно
+npm run build                # собрать dist/GameHelperAI-Setup.exe для раздачи
 node reporter/cgh.js list    # посмотреть все статусы в консоли
 ```
+
+## Codex, Cursor и раздача другим
+
+* **Подключения** (значок вилки над списком) — Claude Code, Codex, Cursor. Подключение добавляет агенту
+  хуки, короткое правило «в конце хода сообщай статус» и скилл game-status; «Отключить» убирает только своё.
+  Codex: `~/.codex/hooks.json` + `~/.codex/AGENTS.md` (один раз разрешить хуки в `/hooks`).
+  Cursor: `~/.cursor/hooks.json` + скилл в `~/.cursor/skills`.
+* **Площадки** (значок стрелки): вход в кабинеты в окне программы или через Chrome-расширение, автозагрузка
+  билда в черновик командой `cgh.js upload <площадка> <билд>` (работает из Claude Code, Codex и Cursor).
+* **Расширение-мост** лежит в `chrome-extension/` и приходит с обновлениями программы. Распакованное расширение
+  само сравнивает свою версию с версией в папке программы и перезагружается (`chrome.runtime.reload`) —
+  нажимать ⟳ в chrome://extensions больше не нужно (кроме перехода со старых версий до 1.2.0).
+* Репортёр живёт в `~/.claude-game-helper/bin` (программа обновляет его при каждом запуске). Если
+  Node.js не установлен, `cgh.cmd` запускает его через саму программу (`ELECTRON_RUN_AS_NODE`).
+* `npm run build` собирает программу из Electron в `node_modules` (ничего не скачивает):
+  `GameHelperAI-Setup.exe` ставит её в `%LOCALAPPDATA%\Programs\GameHelperAI`; при первом запуске она
+  создаёт ярлыки и открывает «Подключения». Дальше обновления приходят через автообновление.
 
 Настройки (уведомления, звук, автозапуск с Windows) находятся под шестерёнкой в окне и в меню трея.
 Крестик прячет окно в трей, «Выход» в меню трея закрывает программу.

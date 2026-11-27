@@ -178,7 +178,8 @@ class Updater {
       const tag = rel.tag_name || rel.name || '';
       if (!parseVer(tag)) throw new Error(`Не понял версию релиза «${tag}»`);
       // если к релизу приложен архив программы — берём его, иначе исходники релиза
-      const asset = (rel.assets || []).find(a => /\.zip$/i.test(a.name || ''));
+      // (GameHelperAI-win-x64.zip — сборка с Electron, а не исходники; её не берём)
+      const asset = (rel.assets || []).find(a => /\.zip$/i.test(a.name || '') && !/-win-x64\.zip$/i.test(a.name || ''));
       const latest = cleanVer(tag);
       if (newer(latest, this.s.current)) {
         const fresh = this.s.latest !== latest;
@@ -253,6 +254,9 @@ class Updater {
 
   /** Скилл game-status живёт в ~/.claude/skills — обновляем его, если он установлен. */
   updateSkill(root) {
+    // новые файлы уже на месте — setup раскладывает репортёр и тексты всем подключённым агентам
+    try { delete require.cache[require.resolve('./setup')]; require('./setup').refresh(); return; }
+    catch (e) { console.error('setup.refresh после обновления:', e.message); }
     const src = path.join(root, 'skill', 'game-status');
     if (!fs.existsSync(src) || !fs.existsSync(SKILL_DST)) return;
     try {
