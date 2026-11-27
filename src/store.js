@@ -90,6 +90,7 @@ function buildModel(sessions, cfg) {
       action: !s.ended && s.status === 'needs' && s.action ? s.action : null,
       desktopId: s.desktopId || null,
       openable: !!s.openable,
+      resumable: !!s.resumable,
       agent: s.agent || 'claude',
       activity: s.status === 'working' && s.activity && !s.ended ? s.activity : null,
       updatedAt: s.updatedAt || 0,

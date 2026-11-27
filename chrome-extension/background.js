@@ -9,6 +9,13 @@ const base = () => `http://127.0.0.1:${self.CGH.port}`;
 
 const MY_VERSION = chrome.runtime.getManifest().version;
 
+// В каком профиле Chrome стоит это расширение (узнаём один раз, см. «привязка» ниже).
+let myProfile = null;
+async function getProfile() {
+  if (myProfile == null) myProfile = (await chrome.storage.local.get('profile')).profile || '';
+  return myProfile;
+}
+
 /** 1.10.0 > 1.9.3 */
 function newer(a, b) {
   const x = String(a || '').split('.').map(Number), y = String(b || '').split('.').map(Number);
@@ -19,7 +26,10 @@ function newer(a, b) {
 async function app(path, body) {
   const r = await fetch(base() + path, {
     method: body ? 'POST' : 'GET',
-    headers: { 'content-type': 'application/json', 'x-cgh-key': self.CGH.key, 'x-cgh-ext-version': MY_VERSION },
+    headers: {
+      'content-type': 'application/json', 'x-cgh-key': self.CGH.key, 'x-cgh-ext-version': MY_VERSION,
+      'x-cgh-ext-profile': await getProfile(),
+    },
     body: body ? JSON.stringify(body) : undefined,
   });
   if (!r.ok) throw new Error('app HTTP ' + r.status);
@@ -79,6 +89,52 @@ async function checkPlatform(task) {
   }
 }
 
+/** Cookies сайта площадки — чтобы программа перенесла вход к себе. */
+async function exportCookies(task) {
+  try {
+    const list = await chrome.cookies.getAll({ domain: task.domain });
+    const cookies = list.map(c => ({
+      name: c.name, value: c.value, domain: c.domain, path: c.path, secure: c.secure, httpOnly: c.httpOnly,
+      sameSite: c.sameSite, hostOnly: c.hostOnly, session: c.session, expirationDate: c.expirationDate,
+    }));
+    return { id: task.id, cookies };
+  } catch (e) {
+    return { id: task.id, error: String(e && e.message || e) };
+  }
+}
+
+// Привязка к профилю: программа открывает в нужном профиле страницу
+// http://127.0.0.1:<порт>/ext/hello?profile=<папка профиля>&nonce=<код>. Расширение видит её
+// (сразу или, если его только что поставили, при запуске), подтверждает код программе
+// и запоминает свой профиль.
+async function claimFrom(tabId, url) {
+  if (!url || !url.startsWith(base() + '/ext/hello?')) return;
+  const q = new URL(url).searchParams;
+  const profile = q.get('profile'), nonce = q.get('nonce');
+  if (!profile || !nonce) return;
+  try {
+    const r = await app('/ext/claim', { profile, nonce });
+    if (!r.ok) return;
+    myProfile = profile;
+    await chrome.storage.local.set({ profile });
+    await chrome.tabs.update(tabId, { url: base() + '/ext/hello?done=1' });
+    tick();
+  } catch (e) {
+    // программа не ответила или код уже использован — пользователь откроет страницу ещё раз
+  }
+}
+
+chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
+  claimFrom(tabId, info.url || (info.status === 'complete' ? tab.url : ''));
+});
+
+/** Расширение только что поставили или Chrome запустился — страница привязки уже может быть открыта. */
+async function claimOpenTabs() {
+  try {
+    for (const t of await chrome.tabs.query({})) await claimFrom(t.id, t.url);
+  } catch (e) {}
+}
+
 let busy = false;
 async function tick() {
   if (busy) return;
@@ -96,6 +152,8 @@ async function tick() {
         await app('/ext/result', { id: t.id, results, at: Date.now() });
       } else if (t.type === 'pf-check') {
         await app('/ext/result', await checkPlatform(t));
+      } else if (t.type === 'pf-cookies') {
+        await app('/ext/result', await exportCookies(t));
       }
     }
   } catch (e) {
@@ -109,5 +167,5 @@ async function tick() {
 
 chrome.alarms.create('cgh-tick', { periodInMinutes: 1 });
 chrome.alarms.onAlarm.addListener(a => { if (a.name === 'cgh-tick') tick(); });
-chrome.runtime.onStartup.addListener(tick);
-chrome.runtime.onInstalled.addListener(tick);
+chrome.runtime.onStartup.addListener(() => { claimOpenTabs(); tick(); });
+chrome.runtime.onInstalled.addListener(() => { claimOpenTabs(); tick(); });

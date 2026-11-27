@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "GameHelperAI — мост",
-  "version": "1.2.0",
+  "version": "1.3.1",
   "description": "Мост GameHelperAI: под твоим входом в Chrome проверяет модерацию в консоли Яндекс Игр и вход в кабинеты площадок, передаёт результат программе на этом компьютере.",
   "background": {
     "service_worker": "background.js"
@@ -9,7 +9,8 @@
   "permissions": [
     "alarms",
     "tabs",
-    "cookies"
+    "cookies",
+    "storage"
   ],
   "host_permissions": [
     "https://*/*",

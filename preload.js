@@ -10,4 +10,5 @@ contextBridge.exposeInMainWorld('cgh', {
   onToast: cb => ipcRenderer.on('toast', (_e, p) => cb(p)),
   toastClick: () => ipcRenderer.send('toast:click'),
   toastClose: () => ipcRenderer.send('toast:close'),
+  toastVoice: (buf, mime) => ipcRenderer.invoke('toast:voice', { buf, mime }),
 });

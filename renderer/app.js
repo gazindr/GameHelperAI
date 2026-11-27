@@ -103,9 +103,14 @@ function render() {
       el.className = cls;
       el.innerHTML = html;
       cardHtml.set(p.key, html);
+      fillComposer(el, p.key);
     } else {
       if (el.className.replace(/\s*flash/, '') !== cls) el.className = cls;
-      if (cardHtml.get(p.key) !== html) { el.innerHTML = html; cardHtml.set(p.key, html); }
+      if (cardHtml.get(p.key) !== html) {
+        const focus = composerFocus(el);
+        el.innerHTML = html; cardHtml.set(p.key, html);
+        fillComposer(el, p.key, focus);
+      }
     }
     if (list.children[i] !== el) list.insertBefore(el, list.children[i] || null);
   });
@@ -190,8 +195,9 @@ function renderChromeSheet() {
     html = `
       <div class="steps">
         <div class="step cur"><span class="step-n">1</span><div class="step-body">
-          <p>Открой страницу расширений Chrome:</p>
-          <button class="btn" data-ch="extensions">Открыть chrome://extensions</button>
+          <p>Открой страницу расширений Chrome: вставь в адресную строку <b>chrome://extensions</b>
+            или нажми кнопку — в Chrome откроется инструкция.</p>
+          <button class="btn" data-ch="extensions">Открыть инструкцию в Chrome</button>
         </div></div>
         <div class="step cur"><span class="step-n">2</span><div class="step-body">
           <p>Справа сверху включи <b>«Режим разработчика»</b>.</p>
@@ -364,12 +370,17 @@ function details(p) {
       </div>`);
   }
 
+  parts.push(composerHtml(p, sel));
+
   const n = p.sessions.length;
   parts.push(`
     <div class="actions">
       ${sel.openable ? `<button class="btn primary" data-act="open-claude" data-id="${esc(sel.id)}">
         <svg viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>
         Открыть в ${esc(agentName)}</button>` : ''}
+      ${!sel.openable && sel.resumable ? `<button class="btn" data-act="open-terminal" data-id="${esc(sel.id)}" title="Продолжить эту сессию в терминале">
+        <svg viewBox="0 0 24 24"><path d="M4 5h16v14H4zM7 9l3 3-3 3M12 15h5"/></svg>
+        Терминал</button>` : ''}
       <button class="btn" data-act="open-folder">
         <svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
         Папка
@@ -416,6 +427,99 @@ function details(p) {
   return `<div class="details">${parts.join('')}</div>`;
 }
 
+// ───────── задачи агенту из программы ─────────
+const drafts = {}; // projectKey → { text, target, msg }
+
+/** Идущий ход в этой сессии (запущенный программой). */
+function runOf(sel) {
+  return (state.runs || []).find(r => r.sessionId === sel.id && !r.endedAt) || null;
+}
+
+function composerHtml(p, sel) {
+  const out = [];
+  const run = runOf(sel);
+  if (run) {
+    out.push(`
+      <div class="runbar">
+        <span class="spinner"></span>
+        <div class="runbar-text"><b>${run.origin === 'telegram' ? 'Задача из Telegram' : 'Задача из программы'} · ${esc(AGENT_NAME[run.agent] || run.agent)}</b>
+          <span>${esc(run.activity || run.prompt)}</span></div>
+        <button class="btn" data-act="run-stop" data-id="${esc(run.id)}">Остановить</button>
+      </div>`);
+  }
+  const found = id => { const e = (state.aiEngines || []).find(x => x.id === id); return !e || e.found; };
+  const opts = [];
+  if (sel.resumable && !run) opts.push(['session', `В эту сессию · ${AGENT_NAME[sel.agent] || 'Claude'}`]);
+  if (found('claude')) opts.push(['new-claude', 'Новая сессия · Claude']);
+  if (found('codex')) opts.push(['new-codex', 'Новая сессия · Codex']);
+  if (!opts.length) return out.join('');
+  out.push(`
+    <div class="composer">
+      <textarea data-composer rows="2" spellcheck="false" placeholder="Написать агенту…  Ctrl+Enter — отправить"></textarea>
+      <div class="composer-row">
+        <select data-comp-target>${opts.map(o => `<option value="${o[0]}">${esc(o[1])}</option>`).join('')}</select>
+        <button class="btn primary" data-act="task-send">Отправить</button>
+      </div>
+      <div class="comp-msg"></div>
+    </div>`);
+  return out.join('');
+}
+
+function composerFocus(el) {
+  const a = document.activeElement;
+  if (!a || !el.contains(a) || !a.matches('[data-composer]')) return null;
+  return { start: a.selectionStart, end: a.selectionEnd };
+}
+
+function fillComposer(el, key, focus) {
+  const ta = el.querySelector('[data-composer]');
+  if (!ta) return;
+  const d = drafts[key] || {};
+  ta.value = d.text || '';
+  const sel = el.querySelector('[data-comp-target]');
+  if (sel && d.target && [...sel.options].some(o => o.value === d.target)) sel.value = d.target;
+  const m = el.querySelector('.comp-msg');
+  if (m && d.msg) { m.textContent = d.msg.text; m.className = 'comp-msg ' + (d.msg.ok ? 'ok-line' : 'err'); }
+  if (focus) { ta.focus(); try { ta.setSelectionRange(focus.start, focus.end); } catch {} }
+}
+
+async function sendTask(card, key) {
+  const p = state.projects.find(x => x.key === key);
+  const ta = card.querySelector('[data-composer]');
+  const target = (card.querySelector('[data-comp-target]') || {}).value;
+  const text = ta ? ta.value.trim() : '';
+  if (!p || !text || !target) return;
+  const sel = p.sessions.find(s => s.id === selectedSession[key]) || p.sessions[0];
+  const btn = card.querySelector('[data-act="task-send"]');
+  if (btn) { btn.disabled = true; btn.textContent = 'Отправляю…'; }
+  const a = target === 'session'
+    ? { type: 'task-start', sessionId: sel.id, text }
+    : { type: 'task-start', key, agent: target === 'new-codex' ? 'codex' : 'claude', text };
+  const r = await cgh.action(a);
+  drafts[key] = r && r.ok
+    ? { target, msg: { ok: true, text: 'Отправил. Ответ появится здесь и придёт уведомлением.' } }
+    : { text, target, msg: { ok: false, text: (r && r.error) || 'Не получилось' } };
+  cardHtml.delete(key); render();
+}
+
+$('list').addEventListener('input', e => {
+  const card = e.target.closest('.card');
+  if (!card) return;
+  const key = card.dataset.key;
+  if (e.target.matches('[data-composer]')) drafts[key] = Object.assign({}, drafts[key], { text: e.target.value, msg: null });
+});
+$('list').addEventListener('change', e => {
+  const card = e.target.closest('.card');
+  if (card && e.target.matches('[data-comp-target]')) drafts[card.dataset.key] = Object.assign({}, drafts[card.dataset.key], { target: e.target.value });
+});
+$('list').addEventListener('keydown', e => {
+  if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && e.target.matches('[data-composer]')) {
+    e.preventDefault();
+    const card = e.target.closest('.card');
+    if (card) sendTask(card, card.dataset.key);
+  }
+});
+
 function updateTimes() {
   document.querySelectorAll('[data-rel]').forEach(el => { el.textContent = rel(+el.dataset.rel); el.title = full(+el.dataset.rel); });
   document.querySelectorAll('[data-abs]').forEach(el => { el.textContent = abs(+el.dataset.abs); });
@@ -445,6 +549,12 @@ $('list').addEventListener('click', e => {
     cgh.action({ type: 'upload-done', id: actEl.dataset.id });
   } else if (act === 'user-done') {
     cgh.action({ type: 'user-done', id: actEl.dataset.id, tell: !!actEl.dataset.tell }).then(r => { if (r && r.error) alert(r.error); });
+  } else if (act === 'task-send') {
+    sendTask(card, key);
+  } else if (act === 'run-stop') {
+    cgh.action({ type: 'run-stop', id: actEl.dataset.id });
+  } else if (act === 'open-terminal') {
+    cgh.action({ type: 'open-terminal', id: actEl.dataset.id }).then(r => { if (r && r.ok === false) alert(r.error); });
   } else if (act === 'open-build') {
     cgh.action({ type: 'open-folder', path: actEl.dataset.path });
   } else if (act === 'more') {
@@ -526,20 +636,50 @@ function renderTelegram() {
     html = `
       <div class="linked-card"><span class="big-dot"></span><div><b>@${esc(t.username)}</b> → ${esc(t.chatName || 'твой чат')}<br><span>${t.lastSentAt ? 'последнее сообщение ' + esc(abs(t.lastSentAt)) : 'сообщений ещё не было'}</span></div></div>
       <div class="group-label">Что присылать</div>
-      ${tg('done', 'Claude закончил задачу')}
-      ${tg('needs', 'Claude ждёт моего действия или ответа')}
+      ${tg('done', 'ИИ закончил задачу')}
+      ${tg('needs', 'ИИ ждёт моего действия или ответа')}
       ${tg('monitors', 'Мониторы (модерация и другие проверки)')}
       ${tg('awayOnly', 'Только когда я отошёл от компьютера (5+ мин)')}
       ${p.awayOnly ? `<div class="hint">Пока ты за компьютером, сообщения копятся и уходят, когда отойдёшь. Неактуальное (уже открыл проект или ответил) не придёт.${t.deferred ? ` <b>Отложено: ${t.deferred}</b>` : ''}</div>` : ''}
+      ${remoteSection(t, p)}
       ${t.error ? `<div class="err">${esc(t.error)}</div>` : ''}
       ${msg}
       <div class="actions">
         <button class="btn" data-tg="test">${PLANE} Отправить тестовое</button>
         <button class="btn ghost danger" data-tg="disconnect">Отключить</button>
       </div>
-      <div class="hint">В боте работает команда <code>/status</code> — сводка по всем проектам.</div>`;
+      <div class="hint">В боте работает команда <code>/status</code> — сводка по всем проектам, <code>/help</code> — что ещё умеет бот.</div>`;
   }
   if (html !== tgHtml) { $('tg-body').innerHTML = html; tgHtml = html; }
+}
+
+const STT_TITLE = { groq: 'Groq', openai: 'OpenAI' };
+function remoteSection(t, p) {
+  const r = t.remote || {};
+  const toggle = (key, label, sub) => `<label class="toggle"><span>${label}${sub ? `<small>${sub}</small>` : ''}</span><input type="checkbox" data-tgpref="${key}" ${p[key] ? 'checked' : ''}><i></i></label>`;
+  let h = `<div class="group-label">Задачи из Telegram</div>
+    ${toggle('commands', 'Принимать задачи текстом и голосом', 'Бот отдаст их Claude Code или Codex в нужном проекте')}`;
+  if (!p.commands) return h;
+  h += `
+    <label class="mf"><span>Что агенту можно без спроса</span><select data-tgremote="perm">
+      ${opt('auto', 'Сам решает, что безопасно (рекомендую)', r.perm)}${opt('edits', 'Только правки файлов в проекте', r.perm)}${opt('full', 'Всё без ограничений', r.perm)}</select></label>
+    ${r.perm === 'full' ? '<div class="hint warn-text">Агент сможет выполнить любую команду на этом компьютере по сообщению из твоего чата.</div>' : ''}
+    <label class="mf"><span>Кому отдавать задачу, если не сказал «клод» или «кодекс»</span><select data-tgremote="agent">
+      ${opt('auto', 'Кто последним работал в проекте', r.agent)}${opt('claude', 'Claude Code', r.agent)}${opt('codex', 'Codex', r.agent)}</select></label>
+    ${toggle('confirm', 'Спрашивать перед запуском', 'Кнопки «Запустить» / «Другой проект» под каждой задачей')}
+    <div class="group-label">Голосовые сообщения</div>`;
+  if (r.sttKey) {
+    h += `<div class="stt-ok"><span>✓ Распознаёт ${esc(STT_TITLE[r.sttProvider] || r.sttProvider)}</span><button class="btn ghost-plain" data-tg="stt-remove">Убрать ключ</button></div>`;
+  } else {
+    h += `
+      <label class="mf"><span>Сервис распознавания речи</span><select data-tgremote="sttProvider">
+        ${opt('groq', 'Groq — бесплатный ключ', r.sttProvider)}${opt('openai', 'OpenAI — платный ключ API', r.sttProvider)}</select></label>
+      <div class="field" style="margin-top:8px"><input id="tg-stt-key" type="password" placeholder="${r.sttProvider === 'openai' ? 'sk-…' : 'gsk_…'}" spellcheck="false" autocomplete="off"><button class="btn primary" data-tg="stt-save">Сохранить</button></div>
+      <button class="link" data-tg="stt-page">Где взять ключ ${esc(STT_TITLE[r.sttProvider] || '')}</button>`;
+  }
+  h += `<div class="hint">Напиши или скажи: «сделай в проекте обби ресайзер отладку по батчам» — проект найду сам, «кодекс» в тексте — отдам Codex.
+    Ответ на моё сообщение о сессии уйдёт в эту сессию. В боте: <code>/projects</code>, <code>/stop</code>.</div>`;
+  return h;
 }
 
 function openTelegram() { tgMsg = null; tgHtml = ''; $('tg-sheet').hidden = false; renderTelegram(); const i = $('tg-token'); if (i) i.focus(); }
@@ -572,6 +712,17 @@ $('tg-body').addEventListener('click', async e => {
     tgHtml = ''; renderTelegram();
     return;
   }
+  if (act === 'stt-page') return cgh.action({ type: 'tg-stt-page', provider: ((state.telegram || {}).remote || {}).sttProvider || 'groq' });
+  if (act === 'stt-save' || act === 'stt-remove') {
+    const provider = ((state.telegram || {}).remote || {}).sttProvider || 'groq';
+    const key = act === 'stt-save' ? ($('tg-stt-key') || {}).value || '' : '';
+    if (act === 'stt-save' && !key.trim()) return;
+    b.disabled = true;
+    const r = await cgh.action({ type: 'tg-stt-key', provider, key });
+    tgMsg = r && r.ok ? { ok: true, text: act === 'stt-save' ? 'Ключ сохранён — пришли боту голосовое' : 'Ключ убран' } : { ok: false, text: (r && r.error) || 'Не получилось' };
+    tgHtml = ''; renderTelegram();
+    return;
+  }
   if (act === 'disconnect' && confirm('Отключить Telegram-бота? Токен будет удалён из программы.')) {
     tgMsg = null;
     cgh.action({ type: 'tg-disconnect' });
@@ -579,10 +730,13 @@ $('tg-body').addEventListener('click', async e => {
 });
 $('tg-body').addEventListener('keydown', e => {
   if (e.key === 'Enter' && e.target.id === 'tg-token') { const b = $('tg-body').querySelector('[data-tg="save"]'); if (b) b.click(); }
+  if (e.key === 'Enter' && e.target.id === 'tg-stt-key') { const b = $('tg-body').querySelector('[data-tg="stt-save"]'); if (b) b.click(); }
 });
 $('tg-body').addEventListener('change', e => {
   const inp = e.target.closest('[data-tgpref]');
   if (inp) cgh.action({ type: 'tg-pref', key: inp.dataset.tgpref, value: inp.checked });
+  const sel = e.target.closest('[data-tgremote]');
+  if (sel) cgh.action({ type: 'tg-remote', patch: { [sel.dataset.tgremote]: sel.value } });
 });
 
 // ───────── обновление программы ─────────
@@ -670,18 +824,104 @@ document.addEventListener('click', e => {
 });
 
 // ───────── площадки: вход и автозагрузка ─────────
+// У площадки может быть несколько аккаунтов; у каждого свой вход и свои проекты — билд проекта
+// уходит в привязанный к нему аккаунт. Вход: «Войти» открывает кабинет в профиле Chrome,
+// «Я вошёл» забирает вход в программу. Всё остальное — в меню «⋯».
 let pfHtml = '';
-let pfMsg = {}; // id → { ok, text }
-const PF_STATE = { ok: 'вход есть', login: 'нужен вход', checking: 'проверяю…', error: 'ошибка' };
+let pfMsg = {};      // `${площадка}:${аккаунт}` → { ok, text }
+let pfMenu = '';     // у какого аккаунта открыто меню «⋯»
+let pfRename = '';   // какой аккаунт сейчас переименовывают
+let pfPick = '';     // у какого аккаунта показан выбор профиля Chrome
+const PF_STATE = { ok: 'вход есть', login: 'нужен вход', waiting: 'ждёт входа', checking: 'проверяю…', error: 'ошибка' };
+
+function pfState() {
+  const s = (state && state.platforms) || {};
+  return Array.isArray(s) ? { list: s, profiles: [] } : { list: s.list || [], profiles: s.profiles || [] };
+}
+
+function pfProjectName(key) {
+  const p = ((state && state.projects) || []).find(x => x.key === key);
+  return p ? p.name : String(key).split(/[\\/]/).filter(Boolean).pop() || key;
+}
+
+function pfProfileLabel(p) { return p.email ? `${p.name} · ${p.email}` : p.name; }
+
+function pfAccount(p, a, profiles) {
+  const l = a.login || {};
+  const key = p.id + ':' + a.id;
+  const many = p.accounts.length > 1;
+  const st = `<span class="pf-st s-${esc(l.state || 'none')}">${esc(PF_STATE[l.state] || 'нужен вход')}</span>`;
+  const profDir = a.profile || 'Default';
+  const prof = profiles.find(x => x.dir === profDir);
+  const viaChrome = profiles.length > 0 && (a.profile || a.mode === 'chrome');
+
+  // имя аккаунта: обычный текст, по «Переименовать» — поле ввода
+  const title = pfRename === key
+    ? `<input class="pf-acc-name" data-pfname="1" value="${esc(a.name)}" spellcheck="false">`
+    : `<span class="pf-acc-title">${esc(a.name)}</span>`;
+
+  // проекты нужны, только когда аккаунтов несколько: иначе всё уходит в единственный
+  let projects = '';
+  if (many) {
+    const chips = (a.projects || []).map(k =>
+      `<span class="pf-chip">${esc(pfProjectName(k))}<button data-pf="unproj" data-key="${esc(k)}" title="Отвязать проект">×</button></span>`).join('');
+    const mine = new Set(a.projects || []);
+    const avail = ((state && state.projects) || []).filter(x => !mine.has(x.key) && x.name !== 'Чаты без проекта');
+    const add = avail.length ? `
+      <select class="pf-sel small" data-pfproj="1" title="Билды этого проекта пойдут в этот аккаунт">
+        <option value="">+ проект</option>
+        ${avail.map(x => `<option value="${esc(x.key)}">${esc(x.name)}</option>`).join('')}
+      </select>` : '';
+    projects = `<div class="pf-projects"><span class="pf-lbl">Проекты:</span>${chips || '<span class="pf-none">не выбраны</span>'}${add}</div>`;
+  }
+
+  // главное действие — только когда входа нет
+  let action = '';
+  if (l.state === 'waiting') {
+    action = `<div class="pf-actions">
+      <button class="btn small" data-pf="import">Я вошёл</button>
+      <a href="#" class="pf-link" data-pf="login">открыть ещё раз</a></div>`;
+  } else if (l.state !== 'ok' && l.state !== 'checking' || pfPick === key) {
+    const pick = viaChrome || pfPick === key ? `
+      <select class="pf-sel" data-pfprofile="1" title="Профиль Chrome, в котором ты входишь в этот аккаунт">
+        ${profiles.map(x => `<option value="${esc(x.dir)}" ${x.dir === profDir ? 'selected' : ''}>${esc(pfProfileLabel(x))}</option>`).join('')}
+      </select>` : '';
+    action = `<div class="pf-actions">
+      ${pick ? `<span class="pf-lbl">Профиль Chrome:</span>${pick}` : ''}
+      <button class="btn small" data-pf="login" data-via="${pick ? 'chrome' : 'app'}" ${p.url ? '' : 'disabled'}>Войти</button></div>`;
+  }
+
+  const note = l.text && l.state !== 'ok' && l.state !== 'checking' ? `<div class="pf-note">${esc(l.text)}</div>` : '';
+  // мост в профиле не на связи — без него «Я вошёл» не сработает
+  const bridgeNote = viaChrome && prof && !prof.bridge && l.state !== 'ok' ? `
+    <div class="pf-note">В профиле «${esc(prof.name)}» ещё нет расширения-моста программы.
+      <a href="#" data-pf="ext-install">Поставить</a> · <a href="#" data-pf="bind">уже поставил</a></div>` : '';
+
+  const menu = pfMenu === key ? `
+    <div class="pf-menu">
+      <button data-pf="check">Проверить вход</button>
+      ${profiles.length ? '<button data-pf="relogin">Войти заново через Chrome</button>' : ''}
+      ${profiles.length ? '<button data-pf="pick">Сменить профиль Chrome</button>' : ''}
+      <button data-pf="login" data-via="app">Войти в окне программы</button>
+      <button data-pf="rename">Переименовать</button>
+      ${many ? '<button data-pf="remove" class="danger">Удалить аккаунт</button>' : ''}
+    </div>` : '';
+
+  const m = pfMsg[key];
+  return `
+    <div class="pf-acc" data-acc="${esc(a.id)}">
+      <div class="pf-head">${title}${st}<button class="pf-x" data-pf="menu" title="Ещё">⋯</button></div>
+      ${menu}${projects}${action}${note}${bridgeNote}
+      ${m ? `<div class="${m.ok ? 'ok-line' : 'err'}">${esc(m.text)}</div>` : ''}
+    </div>`;
+}
 
 function renderPlatforms() {
-  const list = (state && state.platforms) || [];
   if ($('pf-sheet').hidden) return;
-  const focused = document.activeElement && document.activeElement.dataset && document.activeElement.dataset.pfurl;
-  if (focused) return; // не перерисовываем, пока пользователь вводит адрес
+  const { list, profiles } = pfState();
+  const ae = document.activeElement;
+  if (ae && ae.dataset && (ae.dataset.pfurl || ae.dataset.pfname)) return; // не перерисовываем, пока пользователь вводит
   const rows = list.map(p => {
-    const l = p.login || {};
-    const st = l.state ? `<span class="pf-st s-${esc(l.state)}">${esc(PF_STATE[l.state] || l.state)}</span>` : '<span class="pf-st">не проверено</span>';
     const up = p.upload && p.upload.ready
       ? '<span class="pf-up on">автозагрузка</span>'
       : '<span class="pf-up" title="Рецепт загрузки для этой площадки ещё не настроен: билд пока загружаешь ты, программа напомнит">загрузка вручную</span>';
@@ -689,73 +929,113 @@ function renderPlatforms() {
     return `
       <div class="pf-row" data-id="${esc(p.id)}">
         <div class="pf-head">
-          <span class="pf-name">${esc(p.title)}</span>${st}${up}
+          <span class="pf-name">${esc(p.title)}</span>${up}
         </div>
         <input class="pf-url" data-pfurl="1" value="${esc(p.url)}" placeholder="Адрес кабинета, https://…" spellcheck="false">
-        <div class="pf-actions">
-          <div class="seg">
-            <button class="${p.mode === 'app' ? 'on' : ''}" data-pf="mode" data-mode="app" title="Вход в окне программы — отдельно от браузера">В программе</button>
-            <button class="${p.mode === 'chrome' ? 'on' : ''}" data-pf="mode" data-mode="chrome" title="Твой вход в Chrome через расширение-мост">Через Chrome</button>
-          </div>
-          <button class="btn small-plain" data-pf="login" ${p.url ? '' : 'disabled'}>Войти</button>
-          <button class="btn small-plain" data-pf="check" ${p.url ? '' : 'disabled'}>Проверить</button>
-        </div>
-        ${l.text && l.state !== 'ok' ? `<div class="pf-note">${esc(l.text)}${l.checkedAt ? ' · ' + esc(abs(l.checkedAt)) : ''}</div>` : ''}
         ${m ? `<div class="${m.ok ? 'ok-line' : 'err'}">${esc(m.text)}</div>` : ''}
+        <div class="pf-accs">${p.accounts.map(a => pfAccount(p, a, profiles)).join('')}</div>
+        <button class="pf-add" data-pf="add" title="Ещё один кабинет на этой площадке — например, на другую почту">+ ещё аккаунт</button>
       </div>`;
   }).join('');
-  const anyChrome = list.some(p => p.mode === 'chrome');
   const html = `
-    <p class="hint" style="margin-top:0">Войди в кабинеты один раз. Ключи входа остаются в программе или в твоём Chrome —
-      Claude их не видит: он только просит программу загрузить билд в <b>черновик</b>. На модерацию отправляешь ты.
-      Если загрузить не вышло, задача появится в «Ждут тебя».</p>
-    <div class="pf-list">${rows}</div>
-    ${anyChrome || (state.bridge || {}).lastSeenAt ? chromeHint() : ''}`;
+    <p class="hint" style="margin-top:0">Войди в кабинет один раз — дальше Claude просит программу загрузить билд в
+      <b>черновик</b>, на модерацию отправляешь ты. Ключи входа Claude не видит.
+      Если на площадке у тебя несколько кабинетов — «+ ещё аккаунт» и выбери, какие проекты куда.</p>
+    <div class="pf-list">${rows}</div>`;
   if (html !== pfHtml) { $('pf-body').innerHTML = html; pfHtml = html; }
 }
 
-function chromeHint() {
-  const b = (state && state.bridge) || {};
-  if (!b.lastSeenAt) return `<div class="hint">«Через Chrome» работает через расширение-мост в твоём Chrome — его нужно один раз
-    установить: <a href="#" data-pf="chrome-setup">как установить</a>.</div>`;
-  if (b.outdated) return `<div class="hint warn-hint">Расширение в Chrome старой версии${b.extVersion ? " (" + esc(b.extVersion) + ")" : ""}, в программе уже ${esc(b.diskVersion)}.
-    Открой chrome://extensions и один раз нажми ⟳ у «GameHelperAI — мост» — дальше оно будет обновляться само.</div>`;
-  return `<div class="hint">Расширение-мост на связи${b.extVersion ? ' (версия ' + esc(b.extVersion) + ')' : ''}, обновляется само вместе с программой.</div>`;
-}
-
-function openPlatforms() { pfMsg = {}; pfHtml = ''; $('pf-sheet').hidden = false; renderPlatforms(); }
+function openPlatforms() { pfMsg = {}; pfMenu = pfRename = pfPick = ''; pfHtml = ''; $('pf-sheet').hidden = false; renderPlatforms(); }
 function closePlatforms() { $('pf-sheet').hidden = true; }
 $('btn-pf').addEventListener('click', openPlatforms);
 $('pf-close').addEventListener('click', closePlatforms);
 $('pf-sheet').addEventListener('click', e => { if (e.target === $('pf-sheet')) closePlatforms(); });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') closePlatforms(); });
 
+function pfFind(id) { return pfState().list.find(x => x.id === id); }
+function pfRerender() { pfHtml = ''; renderPlatforms(); }
+function pfSay(key, r, okText) {
+  if (r && r.ok === false) pfMsg[key] = { ok: false, text: r.error || 'Не получилось' };
+  else if (okText) pfMsg[key] = { ok: true, text: okText };
+  else delete pfMsg[key];
+  pfRerender();
+}
+
 async function savePfUrl(inp) {
   const id = inp.closest('.pf-row').dataset.id;
-  const p = ((state && state.platforms) || []).find(x => x.id === id);
+  const p = pfFind(id);
   if (!p || p.url === inp.value.trim()) return;
   const r = await cgh.action({ type: 'pf-set-url', id, url: inp.value });
-  pfMsg[id] = r && r.ok ? { ok: true, text: 'Адрес сохранён' } : { ok: false, text: (r && r.error) || 'Не получилось' };
-  inp.blur(); pfHtml = ''; renderPlatforms();
+  inp.blur();
+  pfSay(id, r && r.ok ? r : { ok: false, error: (r && r.error) || 'Не получилось' }, 'Адрес сохранён');
 }
-$('pf-body').addEventListener('change', e => { if (e.target.dataset.pfurl) savePfUrl(e.target); });
-$('pf-body').addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.dataset.pfurl) savePfUrl(e.target); });
+async function savePfName(inp) {
+  const id = inp.closest('.pf-row').dataset.id, acc = inp.closest('.pf-acc').dataset.acc;
+  const r = await cgh.action({ type: 'pf-acc-update', id, acc, patch: { name: inp.value } });
+  pfRename = '';
+  inp.blur();
+  pfSay(id + ':' + acc, r);
+}
+$('pf-body').addEventListener('change', e => {
+  const t = e.target, row = t.closest('.pf-row'), accEl = t.closest('.pf-acc');
+  if (t.dataset.pfurl) return savePfUrl(t);
+  if (t.dataset.pfname) return savePfName(t);
+  if (!row || !accEl) return;
+  const id = row.dataset.id, acc = accEl.dataset.acc;
+  if (t.dataset.pfprofile) return cgh.action({ type: 'pf-acc-update', id, acc, patch: { profile: t.value } });
+  if (t.dataset.pfproj && t.value) return cgh.action({ type: 'pf-acc-update', id, acc, patch: { addProject: t.value } });
+});
+$('pf-body').addEventListener('keydown', e => {
+  if (e.key !== 'Enter') return;
+  if (e.target.dataset.pfurl) savePfUrl(e.target);
+  if (e.target.dataset.pfname) savePfName(e.target);
+});
 $('pf-body').addEventListener('click', async e => {
   const b = e.target.closest('[data-pf]');
   if (!b) return;
-  const id = b.closest('.pf-row').dataset.id;
+  e.preventDefault();
   const act = b.dataset.pf;
-  if (act === 'chrome-setup') { e.preventDefault(); closePlatforms(); return openChromeSheet(); }
-  if (act === 'mode') return cgh.action({ type: 'pf-set-mode', id, mode: b.dataset.mode });
-  if (act === 'login') {
-    const r = await cgh.action({ type: 'pf-login', id });
-    if (r && r.ok === false) { pfMsg[id] = { ok: false, text: r.error }; pfHtml = ''; renderPlatforms(); }
+  const row = b.closest('.pf-row');
+  if (!row) return;
+  const id = row.dataset.id;
+  if (act === 'add') return pfSay(id, await cgh.action({ type: 'pf-acc-add', id }));
+  const accEl = b.closest('.pf-acc');
+  if (!accEl) return;
+  const acc = accEl.dataset.acc, key = id + ':' + acc;
+  const a = ((pfFind(id) || {}).accounts || []).find(x => x.id === acc) || {};
+  const profile = a.profile || 'Default';
+  if (act === 'menu') { pfMenu = pfMenu === key ? '' : key; return pfRerender(); }
+  pfMenu = '';
+  if (act === 'rename') {
+    pfRename = key; pfRerender();
+    const inp = accEl.parentNode && $('pf-body').querySelector(`.pf-row[data-id="${id}"] .pf-acc[data-acc="${acc}"] [data-pfname]`);
+    if (inp) { inp.focus(); inp.select(); }
     return;
   }
-  if (act === 'check') {
+  if (act === 'pick') { pfPick = pfPick === key ? '' : key; return pfRerender(); }
+  if (act === 'unproj') return cgh.action({ type: 'pf-acc-update', id, acc, patch: { removeProject: b.dataset.key } });
+  if (act === 'remove') {
+    if (!confirm(`Удалить аккаунт «${a.name}»? Вход в него в программе тоже удалится.`)) return pfRerender();
+    return pfSay(id, await cgh.action({ type: 'pf-acc-remove', id, acc }));
+  }
+  if (act === 'ext-install') {
+    await cgh.action({ type: 'chrome-open-extensions', profile });
+    return pfSay(key, { ok: true }, 'В Chrome открылась страница с инструкцией — сделай 3 шага оттуда. Когда расширение встанет, надпись здесь пропадёт сама.');
+  }
+  if (act === 'bind') {
+    await cgh.action({ type: 'pf-bind', profile });
+    return pfSay(key, { ok: true }, 'Проверяю мост в этом профиле — через пару секунд надпись пропадёт');
+  }
+  if (act === 'login' || act === 'relogin') {
+    pfPick = '';
+    return pfSay(key, await cgh.action({ type: 'pf-login', id, acc, via: act === 'relogin' ? 'chrome' : b.dataset.via || undefined }));
+  }
+  if (act === 'check' || act === 'import') {
     b.disabled = true;
-    delete pfMsg[id];
-    await cgh.action({ type: 'pf-check', id });
+    delete pfMsg[key];
+    pfRerender();
+    const r = await cgh.action({ type: act === 'check' ? 'pf-check' : 'pf-import', id, acc });
+    if (r && r.ok === false) pfSay(key, r);
   }
 });
 

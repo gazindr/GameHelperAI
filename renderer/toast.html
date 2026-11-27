@@ -44,6 +44,20 @@
     .toast:hover .close { opacity: 1; }
     .close:hover { background: rgba(255,255,255,.08); color: #fff; }
     .bar { position: absolute; left: 0; bottom: 0; height: 2px; width: 100%; background: var(--c); opacity: .55; transform-origin: left; }
+    /* удержание — голосовой ответ */
+    .mic { position: absolute; right: 10px; bottom: 9px; width: 15px; height: 15px; opacity: 0; transition: opacity .15s;
+      fill: none; stroke: #8d92a2; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+    .has-voice:hover .mic { opacity: .8; }
+    .toast.rec { --c: #ff5c6c; }
+    .toast.rec .mic { opacity: 1; stroke: #ff7c88; animation: mic 1s ease-in-out infinite; }
+    @keyframes mic { 50% { transform: scale(1.25); } }
+    .toast.rec .bar, .toast.busy .bar { height: 3px; opacity: .9; transition: transform .06s linear; }
+    .toast.busy { --c: var(--working); }
+    .toast.busy .bar { animation: busy 1.1s ease-in-out infinite; }
+    @keyframes busy { 50% { opacity: .3; } }
+    .toast.sent { --c: var(--done); }
+    .toast.verr { --c: var(--error); }
+    .toast.rec .text, .toast.busy .text, .toast.sent .text, .toast.verr .text { color: #fff; }
   </style>
 </head>
 <body>
@@ -54,6 +68,7 @@
       <div class="text" id="text"></div>
     </div>
     <button class="close" id="close" title="Закрыть">×</button>
+    <svg class="mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
     <div class="bar" id="bar"></div>
   </div>
   <script src="toast.js"></script>

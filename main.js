@@ -9,14 +9,17 @@ const importer = require('./src/importer');
 const { Monitors, loadAll: loadMonitors, findCli } = require('./src/monitors');
 const R = require('./reporter/cgh');
 const { Telegram } = require('./src/telegram');
-const { Bridge } = require('./src/bridge');
+const { Bridge, PORT: BRIDGE_PORT } = require('./src/bridge');
 const claudeApp = require('./src/claudeapp');
 const { Updater } = require('./src/updater');
 const setup = require('./src/setup');
 const { Platforms } = require('./src/platforms');
+const { Runner, resumable } = require('./src/runner');
+const { Remote } = require('./src/remote');
 
-/** Открыть адрес именно в Chrome пользователя (а не в браузере по умолчанию). */
-function openInChrome(url) {
+/** Открыть адрес(а) именно в Chrome пользователя (а не в браузере по умолчанию), в нужном профиле. */
+function openInChrome(url, profile) {
+  const urls = Array.isArray(url) ? url : [url];
   const local = process.env.LOCALAPPDATA || '';
   const candidates = [
     path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Google', 'Chrome', 'Application', 'chrome.exe'),
@@ -24,8 +27,9 @@ function openInChrome(url) {
     path.join(local, 'Google', 'Chrome', 'Application', 'chrome.exe'),
   ];
   const exe = candidates.find(p => fs.existsSync(p));
-  if (!exe) { if (/^https:/.test(url)) shell.openExternal(url); return false; }
-  spawn(exe, [url], { detached: true, stdio: 'ignore' }).unref();
+  if (!exe) { if (/^https:/.test(urls[0])) shell.openExternal(urls[0]); return false; }
+  const args = profile ? ['--profile-directory=' + profile, ...urls] : urls;
+  spawn(exe, args, { detached: true, stdio: 'ignore' }).unref();
   return true;
 }
 
@@ -55,6 +59,8 @@ let bridgeWasConnected = false;
 let updater = null;
 let agents = []; // подключение к Claude Code / Codex / Cursor
 let platforms = null; // вход на площадки и автозагрузка билдов
+let runner = null;    // ходы агентов, запущенные программой (из окна или Telegram)
+let remote = null;    // задачи из Telegram
 const toasts = [];
 
 const STATUS_LABEL = {
@@ -107,6 +113,7 @@ function refresh() {
   for (const s of sessions) {
     try { if ((s.agent || 'claude') === 'claude') s.desktopId = claudeApp.desktopId(s.id); } catch {}
     try { s.openable = !!openLink(s); } catch {}
+    s.resumable = resumable(s);
   }
   model = store.buildModel(sessions, cfg);
   model.monitors = loadMonitors().sort((a, b) => (b.builtin ? 1 : 0) - (a.builtin ? 1 : 0) || String(a.title).localeCompare(b.title));
@@ -130,6 +137,7 @@ function publicState() {
     platforms: platforms ? platforms.publicState() : [],
     monitorConfigs: monitors ? monitors.publicConfigs() : [],
     aiEngines: monitors ? monitors.engines() : [], // для монитора «Спросить ИИ»: Claude Code / Codex
+    runs: runner ? runner.publicState() : [],       // ходы, запущенные программой
   };
 }
 
@@ -171,7 +179,10 @@ function detectChanges(sessions) {
       const becameDone = s.status === 'done' && prev && prev.status !== 'done' && !s.recurring && s.source !== 'import' && s.source !== 'user';
       if (becameNeeds || becameDone) {
         if (becameNeeds || cfg.notifyDone) notify(s);
-        if (telegram) telegram.notify({ kind: 'session', id: s.id, status: s.status, project: s.project, text: s.text, title: s.title, at: s.updatedAt });
+        // задачу из Telegram сопровождает сам запуск (отвечает на твоё сообщение) — не дублируем
+        if (telegram && !(runner && runner.ownsTelegram(s.id))) {
+          telegram.notify({ kind: 'session', id: s.id, status: s.status, project: s.project, text: s.text, title: s.title, at: s.updatedAt, resumable: resumable(s) });
+        }
       }
     }
   }
@@ -355,7 +366,13 @@ function notify(s) {
     monitorId: s.monitorId,
     monitorState: s.monitorState,
   };
-  payload.hint = toastHint(payload);
+  // удержание уведомления — ответить этой сессии голосом (если её можно продолжить)
+  if (payload.sessionId) {
+    let rec = null;
+    try { rec = R.loadSession(payload.sessionId); } catch {}
+    if (rec && resumable(rec)) payload.voice = telegram && telegram.sttKey() ? 'ok' : 'nokey';
+  }
+  payload.hint = toastHint(payload) + (payload.voice ? ' · удерживай — ответить голосом' : '');
   while (toasts.length >= TOAST_MAX) closeToast(toasts[0]);
   const t = new BrowserWindow({
     width: TOAST_W, height: TOAST_H,
@@ -494,6 +511,55 @@ ipcMain.handle('action', async (e, a) => {
     case 'open-folder':
       if (a.path) shell.openPath(a.path.replace(/\//g, path.sep));
       break;
+    case 'tg-remote':
+      if (telegram) telegram.setRemote(a.patch || {});
+      return { ok: true };
+    case 'tg-stt-key': {
+      if (!telegram) return { ok: false };
+      const key = String(a.key || '').trim();
+      if (key && !require('./src/stt').looksLikeKey(a.provider, key)) {
+        return { ok: false, error: a.provider === 'groq' ? 'Ключ Groq начинается с gsk_ — скопируй его целиком' : 'Ключ OpenAI начинается с sk- — скопируй его целиком' };
+      }
+      telegram.setSttKey(a.provider, key);
+      return { ok: true };
+    }
+    case 'tg-stt-page': {
+      const p = require('./src/stt').PROVIDERS[a.provider];
+      if (p) shell.openExternal(p.keysPage);
+      return { ok: !!p };
+    }
+    case 'task-start': {
+      // задача из окна программы: новая сессия в проекте или сообщение в существующую
+      if (!runner) return { ok: false, error: 'Программа ещё запускается' };
+      let cwd = null, agent = a.agent === 'codex' ? 'codex' : 'claude', resumeId = null;
+      if (a.sessionId) {
+        const s = R.loadSession(a.sessionId);
+        if (!s || !resumable(s)) return { ok: false, error: 'Эту сессию нельзя продолжить из программы' };
+        cwd = s.cwd || s.projectPath; agent = s.agent || 'claude'; resumeId = s.id;
+      } else {
+        const p = model && model.projects.find(x => x.key === a.key);
+        cwd = p && p.path;
+      }
+      try {
+        await runner.start({ agent, cwd, prompt: a.text, resumeId, origin: { kind: 'app' } });
+        return { ok: true };
+      } catch (e) { return { ok: false, error: e.message }; }
+    }
+    case 'run-stop':
+      return { ok: !!(runner && runner.stop(a.id)) };
+    case 'open-terminal': {
+      // продолжить сессию в терминале: claude --resume <id> / codex resume <id>
+      const s = R.loadSession(a.id);
+      if (!s || !resumable(s)) return { ok: false, error: 'Эту сессию нельзя открыть в терминале' };
+      const agent = s.agent || 'claude';
+      const exe = await findCli(agent);
+      if (!exe) return { ok: false, error: `Не нашёл ${AGENT_NAME[agent]} на этом компьютере` };
+      const cwd = s.cwd || s.projectPath;
+      const cmd = agent === 'codex' ? `"${exe}" resume ${s.id}` : `"${exe}" --resume ${s.id}`;
+      spawn('cmd.exe', ['/c', `start "${(s.project || 'session').replace(/"/g, '')}" cmd.exe /k "${cmd}"`],
+        { detached: true, stdio: 'ignore', cwd: fs.existsSync(cwd || '') ? cwd : undefined, windowsVerbatimArguments: true }).unref();
+      return { ok: true };
+    }
     case 'open-claude': {
       // открыть эту сессию в её программе (Claude / Codex / Cursor)
       const s = R.loadSession(a.id);
@@ -568,7 +634,9 @@ ipcMain.handle('action', async (e, a) => {
       break;
     }
     case 'chrome-open-extensions':
-      return { ok: openInChrome('chrome://extensions/') };
+      // chrome://extensions снаружи не открыть — открываем свою страницу с инструкцией и привязкой профиля
+      platforms.bindProfile(a.profile || 'Default');
+      return { ok: true };
     case 'chrome-copy-path':
       if (bridge) clipboard.writeText(bridge.publicState().extDir);
       return { ok: true };
@@ -577,13 +645,21 @@ ipcMain.handle('action', async (e, a) => {
       return { ok: true };
     case 'pf-set-url':
       try { platforms.setUrl(a.id, a.url); return { ok: true }; } catch (e) { return { ok: false, error: e.message }; }
-    case 'pf-set-mode':
-      platforms.setMode(a.id, a.mode);
-      return { ok: true };
+    case 'pf-acc-add':
+      try { return { ok: true, acc: platforms.addAccount(a.id) }; } catch (e) { return { ok: false, error: e.message }; }
+    case 'pf-acc-remove':
+      try { await platforms.removeAccount(a.id, a.acc); return { ok: true }; } catch (e) { return { ok: false, error: e.message }; }
+    case 'pf-acc-update':
+      try { platforms.updateAccount(a.id, a.acc, a.patch || {}); return { ok: true }; } catch (e) { return { ok: false, error: e.message }; }
     case 'pf-login':
-      try { platforms.openLogin(a.id, win); return { ok: true }; } catch (e) { return { ok: false, error: e.message }; }
+      try { platforms.openLogin(a.id, a.acc, win, a.via); return { ok: true }; } catch (e) { return { ok: false, error: e.message }; }
     case 'pf-check':
-      return platforms.check(a.id);
+      try { return await platforms.check(a.id, a.acc); } catch (e) { return { ok: false, error: e.message }; }
+    case 'pf-import':
+      try { return await platforms.importLogin(a.id, a.acc); } catch (e) { return { ok: false, error: e.message }; }
+    case 'pf-bind':
+      platforms.bindProfile(a.profile);
+      return { ok: true };
     case 'agent-connect':
     case 'agent-disconnect': {
       try {
@@ -642,10 +718,32 @@ ipcMain.on('toast:click', e => {
 
 ipcMain.on('toast:close', e => closeToast(BrowserWindow.fromWebContents(e.sender)));
 
+/** Голосовой ответ с уведомления: запись из окна уведомления → текст → в сессию этого уведомления. */
+ipcMain.handle('toast:voice', async (e, a) => {
+  const t = BrowserWindow.fromWebContents(e.sender);
+  const p = (t && t.payload) || {};
+  const s = p.sessionId && R.loadSession(p.sessionId);
+  if (!s || !resumable(s)) return { ok: false, error: 'Эту сессию нельзя продолжить голосом' };
+  const key = telegram && telegram.sttKey();
+  if (!key) return { ok: false, error: 'Нет ключа распознавания — добавь его в панели Telegram (Groq бесплатно)' };
+  let text = '';
+  try {
+    const hint = (model ? model.projects : []).slice(0, 30).map(x => x.name).join(', ');
+    text = await require('./src/stt').transcribe(Buffer.from(a.buf), 'voice.' + (/ogg/.test(a.mime || '') ? 'ogg' : 'webm'),
+      telegram.remoteState().sttProvider, key, hint);
+  } catch (err) { return { ok: false, error: 'Не распознал: ' + err.message }; }
+  if (!text) return { ok: false, error: 'Не разобрал ни слова — попробуй ещё раз' };
+  try {
+    await runner.start({ agent: s.agent || 'claude', cwd: s.cwd || s.projectPath, prompt: text, resumeId: s.id, voice: true, origin: { kind: 'app' } });
+  } catch (err) { return { ok: false, error: err.message, text }; }
+  markSeen([s.id]);
+  return { ok: true, text };
+});
+
 // ───────────────────────── lifecycle ─────────────────────────
 
 app.on('second-instance', () => showWindow());
-app.on('before-quit', () => { quitting = true; });
+app.on('before-quit', () => { quitting = true; if (runner) runner.stopAll(); });
 app.on('window-all-closed', e => { /* живём в трее */ });
 
 app.whenReady().then(async () => {
@@ -661,11 +759,23 @@ app.whenReady().then(async () => {
   try { agents = setup.status(); } catch {}
   try { store.pruneOld(); } catch {}
   monitors = new Monitors(cfg, persist, { connected: () => agents });
-  platforms = new Platforms(cfg, persist, () => pushState(), { openInChrome });
+  platforms = new Platforms(cfg, persist, () => pushState(), {
+    openInChrome,
+    bridgeProfiles: () => (bridge ? bridge.liveProfiles() : {}),
+    bridgeUrl: () => `http://127.0.0.1:${BRIDGE_PORT}`,
+    bridgeAny: () => !!(bridge && bridge.connected()),
+  });
   // «программа запущена» — для команды cgh.js upload
   const alive = () => { try { R.writeJsonAtomic(R.ALIVE_FILE, { t: Date.now(), pid: process.pid }); } catch {} };
   if (!SCREENSHOT) { alive(); setInterval(alive, 30000); platforms.start(); }
   telegram = new Telegram(cfg, persist, scheduleRefresh, statusSummary, telegramStillRelevant);
+  runner = new Runner({
+    findCli,
+    getPerm: () => telegram.remoteState().perm,
+    onChange: scheduleRefresh,
+    onEvent: (type, run) => { if (remote) remote.onRunEvent(type, run).catch(e => console.error('remote', e)); },
+  });
+  remote = new Remote({ telegram, runner, projects: () => (model ? model.projects : []), loadSession: R.loadSession, summary: statusSummary });
   runImport();
   refresh();
 
@@ -679,8 +789,9 @@ app.whenReady().then(async () => {
   monitors.start();
   telegram.start();
   bridge = new Bridge(cfg, persist, {
-    tasks: () => [...monitors.chromeTasks(), ...platforms.chromeTasks()],
+    tasks: profile => [...monitors.chromeTasks(), ...platforms.chromeTasks(profile)],
     result: body => { if (!platforms.applyChromeResult(body)) monitors.applyChromeResult(body); scheduleRefresh(); },
+    claim: body => platforms.acceptClaim(body),
     seen: () => { if (!bridgeWasConnected) { bridgeWasConnected = true; scheduleRefresh(); } },
   });
   bridge.start();
@@ -729,8 +840,11 @@ async function takeScreenshot(file) {
     await new Promise(r => setTimeout(r, 900));
     fs.writeFileSync(file.replace(/\.png$/, '-expanded.png'), (await win.webContents.capturePage()).toPNG());
   }
-  if (process.argv.includes('--platforms')) {
+  const pfArg = process.argv.find(a => a === '--platforms' || a.startsWith('--platforms='));
+  if (pfArg) {
     await win.webContents.executeJavaScript("document.getElementById('btn-pf').click()");
+    const pf = pfArg.split('=')[1]; // --platforms=poki — прокрутить к площадке
+    if (pf) await win.webContents.executeJavaScript(`(document.querySelector('.pf-row[data-id="${pf.replace(/[^a-z]/g, '')}"]') || {}).scrollIntoView?.()`);
     await new Promise(r => setTimeout(r, 700));
     fs.writeFileSync(file.replace(/\.png$/, '-platforms.png'), (await win.webContents.capturePage()).toPNG());
   }
@@ -751,6 +865,14 @@ async function takeScreenshot(file) {
     win.webContents.send('open-connections');
     await new Promise(r => setTimeout(r, 700));
     fs.writeFileSync(file.replace(/\.png$/, '-connections.png'), (await win.webContents.capturePage()).toPNG());
+  }
+  if (process.argv.includes('--telegram')) {
+    // панель бота; задачи из Telegram показываем включёнными, чтобы видеть все настройки (в конфиг не пишется)
+    await win.webContents.executeJavaScript("document.getElementById('btn-tg').click()");
+    await new Promise(r => setTimeout(r, 1200));
+    await win.webContents.executeJavaScript("if (state.telegram && state.telegram.prefs) { state.telegram.prefs.commands = true; tgHtml = ''; renderTelegram(); }");
+    await new Promise(r => setTimeout(r, 700));
+    fs.writeFileSync(file.replace(/\.png$/, '-telegram.png'), (await win.webContents.capturePage()).toPNG());
   }
   if (process.argv.includes('--toast')) {
     notifyForce();

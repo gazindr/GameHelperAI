@@ -1,12 +1,15 @@
 'use strict';
-// Telegram-бот: присылает сообщения, когда Claude что-то сделал или ждёт тебя.
+// Telegram-бот: присылает сообщения, когда ИИ (Claude Code / Codex) что-то сделал или ждёт тебя.
 // Токен вводит пользователь в окне программы; хранится зашифрованным (Windows DPAPI через safeStorage).
 // Привязка чата — по одноразовому коду: ссылка t.me/<бот>?start=<код>, чужие чаты игнорируются.
+// Обратно бот принимает задачи текстом и голосом (их разбирает src/remote.js) и нажатия кнопок.
 const crypto = require('crypto');
 const { net, safeStorage, powerMonitor } = require('electron');
 
 const API = process.env.CGH_TELEGRAM_API || 'https://api.telegram.org';
-const DEFAULT_PREFS = { done: true, needs: true, monitors: true, awayOnly: false };
+// commands — принимать задачи из чата (выключено, пока не включишь в окне программы)
+const DEFAULT_PREFS = { done: true, needs: true, monitors: true, awayOnly: false, commands: false, confirm: false };
+const MSG_MAP_MAX = 400; // сколько последних сообщений бота помнить «это про такую-то сессию»
 const AWAY_SEC = 300;                    // «отошёл» = 5 минут без мыши и клавиатуры
 const DEFER_MAX_MS = 24 * 3600 * 1000;   // отложенное старше суток уже не шлём
 const EMOJI = { needs: '🟠', done: '🟢', working: '🔵', error: '🔴', idle: '⚪' };
@@ -33,6 +36,7 @@ class Telegram {
     this.deferTimer = null;
     this.sending = false;
     this.lastError = null;
+    this.handler = null; // { onMessage(msg), onCallback(cb) } — задачи из чата (src/remote.js)
   }
 
   get t() { return this.cfg.telegram || null; }
@@ -60,6 +64,7 @@ class Telegram {
       error: this.lastError,
       lastSentAt: t.lastSentAt || 0,
       deferred: this.deferred.size,
+      remote: this.remoteState(),
     };
   }
 
@@ -99,6 +104,7 @@ class Telegram {
       return { ok: false, error: e.code === 401 ? 'Telegram не принял токен — проверь, что скопировал его целиком' : 'Не удалось связаться с Telegram: ' + e.message };
     }
     const t = { username: me.username, botName: me.first_name, chatId: null, chatName: '', pairCode: crypto.randomInt(100000, 999999).toString(), prefs: this.prefs };
+    if (this.t && this.t.remote) t.remote = this.t.remote;
     if (safeStorage.isEncryptionAvailable()) t.tokenEnc = safeStorage.encryptString(token).toString('base64');
     else t.tokenPlain = token;
     this.cfg.telegram = t;
@@ -137,14 +143,22 @@ class Telegram {
   async loop(gen) {
     let offset = 0;
     try { await this.api('deleteWebhook', {}); } catch {}
+    // меню команд в чате (кнопка «/» рядом с полем ввода)
+    this.api('setMyCommands', { commands: [
+      { command: 'status', description: 'Что сейчас во всех проектах' },
+      { command: 'projects', description: 'Выбрать проект для задачи' },
+      { command: 'stop', description: 'Остановить идущие задачи' },
+      { command: 'help', description: 'Что умеет бот' },
+    ] }).catch(() => {});
     while (gen === this.gen) {
       try {
-        const ups = await this.api('getUpdates', { offset, timeout: 50, allowed_updates: ['message'] }, this.token(), 65000);
+        const ups = await this.api('getUpdates', { offset, timeout: 50, allowed_updates: ['message', 'callback_query'] }, this.token(), 65000);
         if (gen !== this.gen) return;
         if (this.lastError) { this.lastError = null; this.onChange(); }
         for (const u of ups) {
           offset = u.update_id + 1;
-          if (u.message) await this.handle(u.message).catch(() => {});
+          if (u.message) await this.handle(u.message).catch(e => console.error('tg message', e));
+          if (u.callback_query) await this.handleCallback(u.callback_query).catch(e => console.error('tg callback', e));
         }
       } catch (e) {
         if (gen !== this.gen) return;
@@ -168,7 +182,7 @@ class Telegram {
         t.chatName = [msg.from && msg.from.first_name, msg.from && msg.from.last_name].filter(Boolean).join(' ') || (msg.chat.title || '');
         t.pairCode = null;
         this.save(); this.onChange();
-        await this.sendNow('✅ <b>Готово, бот подключён.</b>\nБуду писать сюда, когда Claude закончит задачу или что-то от тебя попросит.\n\n/status — что сейчас происходит во всех проектах');
+        await this.sendNow('✅ <b>Готово, бот подключён.</b>\nБуду писать сюда, когда ИИ (Claude Code или Codex) закончит задачу или что-то от тебя попросит.\n\n/status — что сейчас происходит во всех проектах');
       } else {
         await this.api('sendMessage', { chat_id: chatId, text: 'Чтобы подключить бота, открой ссылку из программы GameHelperAI.' }).catch(() => {});
       }
@@ -179,8 +193,132 @@ class Telegram {
     if (/^\/(status|статус)\b/i.test(text) || text === 'Статус') {
       await this.sendNow(this.summary());
     } else if (/^\/start\b/.test(text) || /^\/help\b/.test(text)) {
-      await this.sendNow('Я присылаю сюда статусы сессий Claude Code.\n\n/status — что сейчас происходит во всех проектах');
+      await this.sendNow(this.helpText());
+    } else if (this.handler && (text || msg.voice || msg.audio || msg.video_note)) {
+      await this.handler.onMessage(msg);
     }
+  }
+
+  helpText() {
+    const lines = ['Я присылаю сюда статусы сессий Claude Code и Codex.', '', '/status — что сейчас происходит во всех проектах'];
+    if (this.prefs.commands) {
+      lines.push('/projects — проекты, в которые можно дать задачу', '/stop — остановить идущие задачи', '',
+        '<b>Задачи:</b> напиши или скажи голосом, например «сделай в проекте обби ресайзер отладку по батчам».',
+        'Сам найду проект и отдам задачу ИИ: Claude или Codex — кто последним работал в проекте (или скажи «клод» / «кодекс»). Ответь на моё сообщение о сессии — текст уйдёт в эту же сессию.');
+    } else {
+      lines.push('', 'Задачи из Telegram выключены — включить: программа → значок самолётика → «Принимать задачи».');
+    }
+    return lines.join('\n');
+  }
+
+  async handleCallback(cb) {
+    const t = this.t;
+    if (!t || !t.chatId || !cb.message || !cb.message.chat || cb.message.chat.id !== t.chatId) {
+      await this.api('answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {});
+      return;
+    }
+    let reply = '';
+    try { if (this.handler) reply = (await this.handler.onCallback(cb)) || ''; } catch (e) { reply = e.message; }
+    await this.api('answerCallbackQuery', { callback_query_id: cb.id, text: String(reply).slice(0, 190) }).catch(() => {});
+  }
+
+  // ───────── задачи из чата: настройки, файлы, связь «сообщение → сессия» ─────────
+
+  remoteState() {
+    const r = (this.t && this.t.remote) || {};
+    return {
+      perm: r.perm || 'auto',
+      agent: r.agent || 'auto',
+      sttProvider: r.sttProvider || 'groq',
+      sttKey: !!this.sttKey(),
+    };
+  }
+
+  setRemote(patch) {
+    if (!this.t) return;
+    const r = Object.assign({}, this.t.remote || {});
+    if (patch.perm && ['auto', 'edits', 'full'].includes(patch.perm)) r.perm = patch.perm;
+    if (patch.agent && ['auto', 'claude', 'codex'].includes(patch.agent)) r.agent = patch.agent;
+    if (patch.sttProvider && ['groq', 'openai'].includes(patch.sttProvider)) r.sttProvider = patch.sttProvider;
+    this.t.remote = r;
+    this.save(); this.onChange();
+  }
+
+  sttKey() {
+    const r = this.t && this.t.remote;
+    if (!r) return null;
+    try {
+      if (r.sttKeyEnc && safeStorage.isEncryptionAvailable()) return safeStorage.decryptString(Buffer.from(r.sttKeyEnc, 'base64'));
+    } catch { return null; }
+    return r.sttKeyPlain || null;
+  }
+
+  setSttKey(provider, key) {
+    if (!this.t) return;
+    const r = Object.assign({}, this.t.remote || {});
+    delete r.sttKeyEnc; delete r.sttKeyPlain;
+    if (provider) r.sttProvider = provider;
+    if (key) {
+      if (safeStorage.isEncryptionAvailable()) r.sttKeyEnc = safeStorage.encryptString(key).toString('base64');
+      else r.sttKeyPlain = key;
+    }
+    this.t.remote = r;
+    this.save(); this.onChange();
+  }
+
+  /** Скачать файл из Telegram (голосовое) → { buf, name } */
+  async downloadFile(fileId) {
+    const f = await this.api('getFile', { file_id: fileId });
+    if (!f || !f.file_path) throw new Error('Telegram не отдал файл');
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 60000);
+    try {
+      const r = await net.fetch(`${API}/file/bot${this.token()}/${f.file_path}`, { signal: ctrl.signal });
+      if (!r.ok) throw new Error('не скачался файл: HTTP ' + r.status);
+      return { buf: Buffer.from(await r.arrayBuffer()), name: f.file_path.split('/').pop() };
+    } finally { clearTimeout(timer); }
+  }
+
+  /** Запомнить, что сообщение бота — про эту сессию: ответ на него уйдёт в неё. */
+  remember(messageId, sessionId) {
+    if (!this.t || !messageId || !sessionId) return;
+    const m = this.t.msgMap || {};
+    m[messageId] = sessionId;
+    const keys = Object.keys(m);
+    if (keys.length > MSG_MAP_MAX) for (const k of keys.sort((a, b) => a - b).slice(0, keys.length - MSG_MAP_MAX)) delete m[k];
+    this.t.msgMap = m;
+    this.save();
+  }
+
+  sessionOf(messageId) {
+    return (this.t && this.t.msgMap && this.t.msgMap[messageId]) || null;
+  }
+
+  /** Отправить сразу, не через очередь; extra — reply_to_message_id, reply_markup. → сообщение Telegram */
+  async send(html, extra = {}) {
+    const t = this.t;
+    if (!t || !t.chatId) return null;
+    const params = Object.assign({ chat_id: t.chatId, text: html, parse_mode: 'HTML', disable_web_page_preview: true }, extra);
+    if (params.reply_to_message_id) {
+      params.reply_parameters = { message_id: params.reply_to_message_id, allow_sending_without_reply: true };
+      delete params.reply_to_message_id;
+    }
+    const m = await this.api('sendMessage', params);
+    t.lastSentAt = Date.now();
+    this.save();
+    return m;
+  }
+
+  async edit(messageId, html, markup) {
+    const t = this.t;
+    if (!t || !t.chatId || !messageId) return;
+    const params = { chat_id: t.chatId, message_id: messageId, text: html, parse_mode: 'HTML', disable_web_page_preview: true };
+    if (markup !== undefined) params.reply_markup = markup || { inline_keyboard: [] };
+    await this.api('editMessageText', params).catch(e => { if (!/not modified/i.test(e.message)) throw e; });
+  }
+
+  async typing() {
+    if (this.t && this.t.chatId) await this.api('sendChatAction', { chat_id: this.t.chatId, action: 'typing' }).catch(() => {});
   }
 
   // ───────── отправка ─────────
@@ -206,7 +344,7 @@ class Telegram {
   }
 
   enqueue(ev) {
-    this.queue.push({ text: this.format(ev), tries: 0 });
+    this.queue.push({ text: this.format(ev), tries: 0, sessionId: ev.kind === 'session' && ev.resumable ? ev.id : null });
     this.pump();
   }
 
@@ -251,16 +389,18 @@ class Telegram {
     }
     const lines = [`${EMOJI[ev.status] || '⚪'} <b>${esc(ev.project)}</b> · ${LABEL[ev.status] || ev.status}`];
     if (ev.text) lines.push(esc(ev.text));
-    lines.push(`<i>${ev.title ? '💬 ' + esc(ev.title) + ' · ' : ''}${hhmm(ev.at)}</i>`);
+    const reply = ev.resumable && this.prefs.commands ? ' · ↩️ ответь, чтобы написать в сессию' : '';
+    lines.push(`<i>${ev.title ? '💬 ' + esc(ev.title) + ' · ' : ''}${hhmm(ev.at)}${reply}</i>`);
     return lines.join('\n');
   }
 
   async sendNow(html) {
     const t = this.t;
-    if (!t || !t.chatId) return;
-    await this.api('sendMessage', { chat_id: t.chatId, text: html, parse_mode: 'HTML', disable_web_page_preview: true });
+    if (!t || !t.chatId) return null;
+    const m = await this.api('sendMessage', { chat_id: t.chatId, text: html, parse_mode: 'HTML', disable_web_page_preview: true });
     t.lastSentAt = Date.now();
     this.save();
+    return m;
   }
 
   async pump() {
@@ -270,8 +410,9 @@ class Telegram {
       while (this.queue.length) {
         const item = this.queue[0];
         try {
-          await this.sendNow(item.text);
+          const m = await this.sendNow(item.text);
           this.queue.shift();
+          if (m && item.sessionId) this.remember(m.message_id, item.sessionId);
           if (this.lastError) { this.lastError = null; this.onChange(); }
           await sleep(400);
         } catch (e) {

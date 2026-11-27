@@ -375,6 +375,10 @@ function handleHook(input) {
     default:
       return;
   }
+  // Codex шлёт SessionEnd и для чата, который потом продолжают (30 мин без открытого окна,
+  // закрытие Codex): любое событие, кроме самого SessionEnd, значит, что сессия снова жива,
+  // иначе она так и остаётся «закрытой» и уведомлений по ней не будет
+  if (ev !== 'SessionEnd') rec.ended = false;
   saveSession(rec);
 }
 
@@ -382,7 +386,7 @@ function handleHook(input) {
 
 function parseArgs(argv) {
   const opts = {}; const rest = [];
-  const keys = { '--session': 'session', '--cwd': 'cwd', '--answer': 'answer', '--upload': 'upload', '--build': 'build', '--game': 'game', '--wait': 'wait' };
+  const keys = { '--session': 'session', '--cwd': 'cwd', '--answer': 'answer', '--upload': 'upload', '--build': 'build', '--game': 'game', '--wait': 'wait', '--account': 'account' };
   for (let i = 0; i < argv.length; i++) {
     if (keys[argv[i]]) opts[keys[argv[i]]] = argv[++i];
     else rest.push(argv[i]);
@@ -443,7 +447,8 @@ function cmdSet(argv) {
 
 // ───────────────────────── upload mode ─────────────────────────
 // Автозагрузка билда в черновик площадки — её делает программа GameHelperAI под своим входом.
-//   node cgh.js upload <yandex|crazygames|poki|playgama|mcplay> "<архив или папка билда>" [--game <id или ссылка>] [--wait <сек>]
+//   node cgh.js upload <yandex|crazygames|poki|playgama|mcplay> "<архив или папка билда>" [--game <id или ссылка>] [--account <имя>] [--wait <сек>]
+// Если на площадке несколько аккаунтов, берётся тот, к которому в «Площадках» привязан проект.
 // Печатает результат и завершается с кодом 0 (загружено) или 1 (не вышло — загрузить вручную).
 const UPLOADS_DIR = path.join(ROOT, 'uploads');
 const ALIVE_FILE = path.join(ROOT, 'app-alive.json');
@@ -464,7 +469,10 @@ function cmdUpload(argv) {
   const job = {
     id: Date.now().toString(36) + '-' + crypto.randomBytes(3).toString('hex'),
     platform: String(platform).toLowerCase(), build: buildPath, game: opts.game || '',
-    session: rec.id, cwd: opts.cwd || process.cwd(), state: 'queued', createdAt: Date.now(),
+    account: opts.account || '', // какой аккаунт площадки; без него — тот, к которому привязан проект
+    session: rec.id, cwd: opts.cwd || process.cwd(),
+    projectKey: rec.projectKey || projectInfo(opts.cwd || process.cwd()).projectKey,
+    state: 'queued', createdAt: Date.now(),
   };
   fs.mkdirSync(UPLOADS_DIR, { recursive: true });
   const file = path.join(UPLOADS_DIR, job.id + '.json');
@@ -480,7 +488,7 @@ function cmdUpload(argv) {
     if (j.progress && j.progress !== last) { last = j.progress; console.log('… ' + j.progress); }
     if (j.state === 'done') {
       const r = j.result || {};
-      console.log('ЗАГРУЖЕНО в черновик: ' + job.platform + (r.version ? ', версия ' + r.version : '') + (r.url ? ' — ' + r.url : ''));
+      console.log('ЗАГРУЖЕНО в черновик: ' + job.platform + (r.account ? ' (аккаунт ' + r.account + ')' : '') + (r.version ? ', версия ' + r.version : '') + (r.url ? ' — ' + r.url : ''));
       process.exit(0);
     }
     if (j.state === 'failed') fail(j.error || 'неизвестная ошибка');
