@@ -504,10 +504,12 @@ function cmdUpload(argv) {
     if (j.state === 'done') {
       const r = j.result || {};
       if (r.dryRun) {
-        console.log('ПРОВЕРЕНО, НЕ ЗАГРУЖАЛ: ' + job.platform + (r.account ? ' (аккаунт ' + r.account + ')' : '') + (r.game ? ', игра ' + r.game : '') + (r.version ? ', версия ' + r.version : ''));
+        console.log('ПРОВЕРЕНО, НЕ ЗАГРУЖАЛ: ' + job.platform + (r.account ? ' (аккаунт ' + r.account + ')' : '') + (r.game ? ', игра ' + r.game : '') + (r.version ? ', версия ' + r.version : '') + (r.url ? ' — ' + r.url : ''));
+        if (r.note) console.log('ДАЛЬШЕ: ' + r.note);
         process.exit(0);
       }
       console.log('ЗАГРУЖЕНО в черновик: ' + job.platform + (r.account ? ' (аккаунт ' + r.account + ')' : '') + (r.version ? ', версия ' + r.version : '') + (r.url ? ' — ' + r.url : ''));
+      if (r.note) console.log('ДАЛЬШЕ: ' + r.note); // что пользователю сделать в кабинете (не модерация)
       process.exit(0);
     }
     if (j.state === 'failed') fail(j.error || 'неизвестная ошибка');

@@ -23,10 +23,10 @@
  */
 const RECIPES = {
   yandex: require('./yandex'),      // запросы консоли games.yandex.ru/console: архив в черновик или A/B-тест версий
-  // crazygames: require('./crazygames'),
+  crazygames: require('./crazygames'), // запросы кабинета (Firebase-вход из Chrome/окна программы): файлы → новая версия-черновик
   poki: require('./poki'),          // API Poki for Developers (как у @poki/cli), вход OAuth
   playgama: require('./playgama'),  // официальный MCP кабинета (developer.playgama.com/api/mcp), вход OAuth; только архив в форму
-  // mcplay: require('./mcplay'),
+  mcplay: require('./mcplay'),          // запросы кабинета (cookies): архив в черновую версию + автопроверка Verification
 };
 
 function get(id) { return RECIPES[id] || null; }

@@ -167,6 +167,56 @@ async function exportCookies(task) {
   }
 }
 
+// ───────── вход в кабинет CrazyGames (для загрузки билда программой) ─────────
+// Кабинет входит через Firebase, вход лежит в IndexedDB страницы, а не в cookies. Открываем
+// кабинет в свёрнутом окне (страница сама обновит просроченный токен) и читаем оттуда только
+// короткий ID-токен (живёт час) — долгий refresh-токен не трогаем. Только developer.crazygames.com.
+const FIREBASE_SITES = /^https:\/\/developer\.crazygames\.com\//;
+
+function readFirebaseAuth() {
+  return new Promise(resolve => {
+    const req = indexedDB.open('firebaseLocalStorageDb');
+    req.onupgradeneeded = () => req.transaction.abort(); // базы нет — не создаём её
+    req.onerror = () => resolve({ error: 'нет входа' });
+    req.onsuccess = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains('firebaseLocalStorage')) { db.close(); resolve({ error: 'нет входа' }); return; }
+      const q = db.transaction('firebaseLocalStorage').objectStore('firebaseLocalStorage').getAll();
+      q.onerror = () => { db.close(); resolve({ error: 'не читается вход' }); };
+      q.onsuccess = () => {
+        db.close();
+        const row = (q.result || []).find(r => /^firebase:authUser:/.test(r.fbase_key || ''));
+        const u = row && row.value, t = u && u.stsTokenManager;
+        resolve(t && t.accessToken ? { accessToken: t.accessToken, expiresAt: Number(t.expirationTime) || 0, email: u.email || '' } : { error: 'нет входа' });
+      };
+    };
+  });
+}
+
+async function firebaseAuth(task) {
+  if (!FIREBASE_SITES.test(task.url || '')) return { id: task.id, error: 'сайт не разрешён' };
+  let win;
+  try {
+    win = await chrome.windows.create({ url: task.url, focused: false, state: 'minimized' });
+    const tabId = win.tabs[0].id;
+    await waitComplete(tabId, 30000);
+    let auth = { error: 'нет входа' };
+    for (let i = 0; i < 12; i++) {
+      await sleep(2500);
+      const tab = await chrome.tabs.get(tabId);
+      if (!FIREBASE_SITES.test(tab.url || '')) continue; // ещё перенаправляет
+      const [r] = await chrome.scripting.executeScript({ target: { tabId }, func: readFirebaseAuth });
+      auth = (r && r.result) || auth;
+      if (auth.accessToken && auth.expiresAt > Date.now() + 10 * 60 * 1000) break;
+    }
+    return { id: task.id, auth };
+  } catch (e) {
+    return { id: task.id, error: String(e && e.message || e) };
+  } finally {
+    if (win) chrome.windows.remove(win.id).catch(() => {});
+  }
+}
+
 // Привязка к профилю: программа открывает в нужном профиле страницу
 // http://127.0.0.1:<порт>/ext/hello?profile=<папка профиля>&nonce=<код>. Расширение видит её
 // (сразу или, если его только что поставили, при запуске), подтверждает код программе
@@ -211,6 +261,7 @@ async function tick() {
     if (newer(ext.version, MY_VERSION)) { chrome.runtime.reload(); return; }
     had = tasks.length > 0;
     for (const t of tasks) {
+      if (t.type === 'pf-firebase') { await app('/ext/result', await firebaseAuth(t)); continue; }
       if (t.type === 'yandex-moderation') {
         const results = await checkYandex(t);
         await app('/ext/result', { id: t.id, results, at: Date.now() });
