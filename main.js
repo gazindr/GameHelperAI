@@ -171,7 +171,7 @@ function statusSummary() {
 }
 
 function detectChanges(sessions) {
-  const next = new Map(sessions.map(s => [s.id, { status: s.status, text: s.text, updatedAt: s.updatedAt }]));
+  const next = new Map(sessions.map(s => [s.id, { status: s.status, text: s.text, updatedAt: s.updatedAt, reportedAt: s.reportedAt }]));
   if (prevSessions) {
     for (const s of sessions) {
       const prev = prevSessions.get(s.id);
@@ -179,7 +179,11 @@ function detectChanges(sessions) {
       const becameNeeds = (s.status === 'needs' || s.status === 'error') &&
         (!prev || prev.status !== s.status || prev.text !== s.text);
       // «готово» от повторяющихся задач (cron) и из импорта не уведомляем — это шум
-      const becameDone = s.status === 'done' && prev && prev.status !== 'done' && !s.recurring && s.source !== 'import' && s.source !== 'user';
+      // агент сам доложил «готово» (cgh set) — это новый результат, даже если и до этого было «готово»:
+      // без работающих хуков (Codex их не запустил) статус «в работе» не ставится и иначе уведомления нет
+      const agentReported = s.source === 'claude' && !!s.reportedAt && (!prev || prev.reportedAt !== s.reportedAt);
+      const becameDone = s.status === 'done' && (agentReported || (prev && prev.status !== 'done')) &&
+        !s.recurring && s.source !== 'import' && s.source !== 'user';
       if (becameNeeds || becameDone) {
         if (becameNeeds || cfg.notifyDone) notify(s);
         // задачу из Telegram сопровождает сам запуск (отвечает на твоё сообщение) — не дублируем

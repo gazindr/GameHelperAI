@@ -130,7 +130,7 @@ function setStatus(rec, status, text, source) {
   rec.quiet = false;
   if (changed) {
     rec.history = rec.history || [];
-    rec.history.push({ t: now, status, text });
+    rec.history.push({ t: now, status, text, source });
     if (rec.history.length > HISTORY_MAX) rec.history = rec.history.slice(-HISTORY_MAX);
   }
 }
@@ -437,6 +437,7 @@ function cmdSet(argv) {
   const text = clean(rest.slice(1).join(' '), 200) || { needs: 'Нужно твоё действие', done: 'Готово', working: 'В работе', error: 'Ошибка', idle: 'Ожидает' }[status];
   const rec = findCurrentSession(opts);
   setStatus(rec, status, text, 'claude');
+  rec.reportedAt = Date.now(); // программа уведомит о каждом таком отчёте, даже «готово» → «готово»
   if (opts.answer) rec.answer = { text: cleanAnswer(opts.answer, 1200), t: Date.now() };
   // «загрузи билд на площадку»: в программе появится кнопка «Загрузил»
   rec.action = opts.upload
