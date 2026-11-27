@@ -165,9 +165,31 @@ function renderMonitors() {
   $('monitors').hidden = !mons.length;
 }
 
+// Сжатие мониторов при прокрутке списка вниз; наверху — снова полный вид.
+function syncMonCompact() {
+  const box = $('monitors'), list = $('list');
+  const top = list.scrollTop;
+  const compact = box.classList.contains('compact');
+  if (!compact && top > 30) {
+    box.classList.add('compact');
+    // Если после сжатия список почти перестал прокручиваться, он упрётся в 0
+    // и мониторы будут прыгать туда-обратно — тогда не сжимаем.
+    if (list.scrollHeight - list.clientHeight < 8) box.classList.remove('compact');
+  } else if (compact && top < 4) {
+    box.classList.remove('compact');
+  }
+}
+$('list').addEventListener('scroll', syncMonCompact, { passive: true });
+window.addEventListener('resize', syncMonCompact);
+
 $('monitors').addEventListener('click', e => {
   const b = e.target.closest('[data-mact]');
   const mon = e.target.closest('.mon');
+  // Клик по сжатому монитору — вернуться наверх и развернуть мониторы.
+  if (!b && mon && $('monitors').classList.contains('compact')) {
+    $('list').scrollTo({ top: 0, behavior: 'smooth' });
+    return;
+  }
   if (!b || !mon) return;
   if (b.dataset.mact === 'monitor-remove' && !confirm('Убрать этот монитор?')) return;
   if (b.dataset.mact === 'chrome-setup') return openChromeSheet();

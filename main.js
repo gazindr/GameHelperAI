@@ -848,6 +848,12 @@ async function takeScreenshot(file) {
     await new Promise(r => setTimeout(r, 700));
     fs.writeFileSync(file.replace(/\.png$/, '-platforms.png'), (await win.webContents.capturePage()).toPNG());
   }
+  if (process.argv.includes('--scrolled')) {
+    // список прокручен вниз — мониторы в сжатом виде
+    await win.webContents.executeJavaScript("document.getElementById('list').scrollTop = 200; list.dispatchEvent(new Event('scroll'))"); // в скрытом окне событие прокрутки само не приходит
+    await new Promise(r => setTimeout(r, 600));
+    fs.writeFileSync(file.replace(/\.png$/, '-scrolled.png'), (await win.webContents.capturePage()).toPNG());
+  }
   if (process.argv.includes('--monitors')) {
     await Promise.all([findCli('claude'), findCli('codex')]); // список ИИ для формы «Спросить ИИ»
     pushState();
