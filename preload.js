@@ -1,0 +1,12 @@
+'use strict';
+const { contextBridge, ipcRenderer } = require('electron');
+
+contextBridge.exposeInMainWorld('cgh', {
+  getState: () => ipcRenderer.invoke('state:get'),
+  action: a => ipcRenderer.invoke('action', a),
+  onState: cb => ipcRenderer.on('state', (_e, s) => cb(s)),
+  onFocusProject: cb => ipcRenderer.on('focus-project', (_e, k) => cb(k)),
+  onToast: cb => ipcRenderer.on('toast', (_e, p) => cb(p)),
+  toastClick: () => ipcRenderer.send('toast:click'),
+  toastClose: () => ipcRenderer.send('toast:close'),
+});

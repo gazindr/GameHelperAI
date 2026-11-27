@@ -1,0 +1,6 @@
+node_modules/
+# создаётся программой на каждой машине, в нём секретный ключ моста с расширением
+chrome-extension/config.js
+.claude/settings.local.json
+*.log
+*.lnk

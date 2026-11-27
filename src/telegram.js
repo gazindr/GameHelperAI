@@ -1,0 +1,302 @@
+'use strict';
+// Telegram-бот: присылает сообщения, когда Claude что-то сделал или ждёт тебя.
+// Токен вводит пользователь в окне программы; хранится зашифрованным (Windows DPAPI через safeStorage).
+// Привязка чата — по одноразовому коду: ссылка t.me/<бот>?start=<код>, чужие чаты игнорируются.
+const crypto = require('crypto');
+const { net, safeStorage, powerMonitor } = require('electron');
+
+const API = process.env.CGH_TELEGRAM_API || 'https://api.telegram.org';
+const DEFAULT_PREFS = { done: true, needs: true, monitors: true, awayOnly: false };
+const AWAY_SEC = 300;                    // «отошёл» = 5 минут без мыши и клавиатуры
+const DEFER_MAX_MS = 24 * 3600 * 1000;   // отложенное старше суток уже не шлём
+const EMOJI = { needs: '🟠', done: '🟢', working: '🔵', error: '🔴', idle: '⚪' };
+const LABEL = { needs: 'нужно твоё действие', done: 'готово', working: 'в работе', error: 'ошибка', idle: 'ожидает' };
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const esc = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const hhmm = t => new Date(t || Date.now()).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+
+class Telegram {
+  /**
+   * @param cfg       общий конфиг программы (раздел cfg.telegram)
+   * @param save      сохранить конфиг
+   * @param onChange  перерисовать окно
+   * @param summary   () => текст для /status
+   * @param stillRelevant (ev) => true, если событие всё ещё актуально (статус тот же, ты его не открыл)
+   */
+  constructor(cfg, save, onChange, summary, stillRelevant) {
+    this.cfg = cfg; this.save = save; this.onChange = onChange; this.summary = summary;
+    this.stillRelevant = stillRelevant || (() => true);
+    this.gen = 0;
+    this.queue = [];
+    this.deferred = new Map(); // ключ события → ev; ждут, пока ты отойдёшь от компьютера
+    this.deferTimer = null;
+    this.sending = false;
+    this.lastError = null;
+  }
+
+  get t() { return this.cfg.telegram || null; }
+  get prefs() { return Object.assign({}, DEFAULT_PREFS, (this.t && this.t.prefs) || {}); }
+
+  token() {
+    const t = this.t;
+    if (!t) return null;
+    try {
+      if (t.tokenEnc && safeStorage.isEncryptionAvailable()) return safeStorage.decryptString(Buffer.from(t.tokenEnc, 'base64'));
+    } catch { return null; }
+    return t.tokenPlain || null;
+  }
+
+  publicState() {
+    const t = this.t;
+    if (!t) return { configured: false };
+    return {
+      configured: true,
+      username: t.username,
+      linked: !!t.chatId,
+      chatName: t.chatName || '',
+      pairLink: t.username && t.pairCode ? `https://t.me/${t.username}?start=${t.pairCode}` : null,
+      prefs: this.prefs,
+      error: this.lastError,
+      lastSentAt: t.lastSentAt || 0,
+      deferred: this.deferred.size,
+    };
+  }
+
+  async api(method, params = {}, token = this.token(), timeoutMs = 20000) {
+    if (!token) throw new Error('Бот не настроен');
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const r = await net.fetch(`${API}/bot${token}/${method}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(params),
+        signal: ctrl.signal,
+      });
+      const j = await r.json().catch(() => ({ ok: false, description: 'HTTP ' + r.status }));
+      if (!j.ok) {
+        const err = new Error(j.description || 'Ошибка Telegram');
+        err.code = j.error_code;
+        throw err;
+      }
+      return j.result;
+    } catch (e) {
+      if (e.name === 'AbortError') throw new Error('Telegram не отвечает');
+      throw e;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // ───────── настройка ─────────
+
+  async setToken(raw) {
+    const token = String(raw || '').trim();
+    if (!/^\d{5,}:[A-Za-z0-9_-]{30,}$/.test(token)) return { ok: false, error: 'Это не похоже на токен бота. Он выглядит так: 1234567890:AAH…' };
+    let me;
+    try { me = await this.api('getMe', {}, token); } catch (e) {
+      return { ok: false, error: e.code === 401 ? 'Telegram не принял токен — проверь, что скопировал его целиком' : 'Не удалось связаться с Telegram: ' + e.message };
+    }
+    const t = { username: me.username, botName: me.first_name, chatId: null, chatName: '', pairCode: crypto.randomInt(100000, 999999).toString(), prefs: this.prefs };
+    if (safeStorage.isEncryptionAvailable()) t.tokenEnc = safeStorage.encryptString(token).toString('base64');
+    else t.tokenPlain = token;
+    this.cfg.telegram = t;
+    this.lastError = null;
+    this.save();
+    this.start();
+    this.onChange();
+    return { ok: true };
+  }
+
+  setPref(key, value) {
+    if (!this.t || !(key in DEFAULT_PREFS)) return;
+    this.t.prefs = Object.assign({}, this.prefs, { [key]: !!value });
+    this.save();
+    if (key === 'awayOnly' && !value) this.flushDeferred(true); // выключил — отправляем, что накопилось
+    this.onChange();
+  }
+
+  disconnect() {
+    this.gen++;
+    delete this.cfg.telegram;
+    this.queue = [];
+    this.deferred.clear();
+    this.lastError = null;
+    this.save(); this.onChange();
+  }
+
+  // ───────── приём сообщений (long polling) ─────────
+
+  start() {
+    if (!this.token()) return;
+    const gen = ++this.gen;
+    this.loop(gen);
+  }
+
+  async loop(gen) {
+    let offset = 0;
+    try { await this.api('deleteWebhook', {}); } catch {}
+    while (gen === this.gen) {
+      try {
+        const ups = await this.api('getUpdates', { offset, timeout: 50, allowed_updates: ['message'] }, this.token(), 65000);
+        if (gen !== this.gen) return;
+        if (this.lastError) { this.lastError = null; this.onChange(); }
+        for (const u of ups) {
+          offset = u.update_id + 1;
+          if (u.message) await this.handle(u.message).catch(() => {});
+        }
+      } catch (e) {
+        if (gen !== this.gen) return;
+        if (e.code === 401) { this.lastError = 'Токен больше не действует — подключи бота заново'; this.onChange(); return; }
+        if (e.code !== 409) { this.lastError = e.message; this.onChange(); }
+        await sleep(e.code === 409 ? 3000 : 15000);
+      }
+    }
+  }
+
+  async handle(msg) {
+    const t = this.t;
+    if (!t || !msg.chat) return;
+    const text = String(msg.text || '').trim();
+    const chatId = msg.chat.id;
+
+    if (!t.chatId) {
+      const m = text.match(/^\/start(?:@\w+)?\s+(\d{6})$/);
+      if (m && m[1] === t.pairCode) {
+        t.chatId = chatId;
+        t.chatName = [msg.from && msg.from.first_name, msg.from && msg.from.last_name].filter(Boolean).join(' ') || (msg.chat.title || '');
+        t.pairCode = null;
+        this.save(); this.onChange();
+        await this.sendNow('✅ <b>Готово, бот подключён.</b>\nБуду писать сюда, когда Claude закончит задачу или что-то от тебя попросит.\n\n/status — что сейчас происходит во всех проектах');
+      } else {
+        await this.api('sendMessage', { chat_id: chatId, text: 'Чтобы подключить бота, открой ссылку из программы GameHelperAI.' }).catch(() => {});
+      }
+      return;
+    }
+    if (chatId !== t.chatId) return; // чужие чаты молча игнорируем
+
+    if (/^\/(status|статус)\b/i.test(text) || text === 'Статус') {
+      await this.sendNow(this.summary());
+    } else if (/^\/start\b/.test(text) || /^\/help\b/.test(text)) {
+      await this.sendNow('Я присылаю сюда статусы сессий Claude Code.\n\n/status — что сейчас происходит во всех проектах');
+    }
+  }
+
+  // ───────── отправка ─────────
+
+  isLinked() { return !!(this.t && this.t.chatId && this.token()); }
+
+  /** Событие от программы: { kind: 'session'|'monitor', id, status, project, text, title, at } */
+  notify(ev) {
+    if (!this.isLinked()) return;
+    const p = this.prefs;
+    if (ev.kind === 'monitor' ? !p.monitors : (ev.status === 'done' ? !p.done : !p.needs)) return;
+    if (p.awayOnly && this.isActive()) {
+      // ты за компьютером — не выбрасываем, а откладываем до момента, когда отойдёшь.
+      // От одной сессии хранится только последнее событие.
+      const key = ev.kind + ':' + (ev.id || ev.project);
+      this.deferred.delete(key);
+      this.deferred.set(key, Object.assign({ deferredAt: Date.now() }, ev));
+      this.armDeferTimer();
+      this.onChange();
+      return;
+    }
+    this.enqueue(ev);
+  }
+
+  enqueue(ev) {
+    this.queue.push({ text: this.format(ev), tries: 0 });
+    this.pump();
+  }
+
+  isActive() {
+    try { return powerMonitor.getSystemIdleState(AWAY_SEC) === 'active'; } catch { return false; }
+  }
+
+  armDeferTimer() {
+    if (this.deferTimer) return;
+    this.deferTimer = setInterval(() => this.flushDeferred(false), 20000);
+  }
+
+  /** Отправить отложенное, если ты отошёл (или force). Неактуальное молча выбрасываем. */
+  flushDeferred(force) {
+    if (!this.deferred.size) { clearInterval(this.deferTimer); this.deferTimer = null; return; }
+    if (!force && this.prefs.awayOnly && this.isActive()) {
+      // пока ждём — чистим то, что уже потеряло смысл (ты сам открыл проект, статус сменился)
+      let changed = false;
+      for (const [k, ev] of this.deferred) {
+        if (Date.now() - ev.deferredAt > DEFER_MAX_MS || !this.safeRelevant(ev)) { this.deferred.delete(k); changed = true; }
+      }
+      if (changed) this.onChange();
+      return;
+    }
+    const list = [...this.deferred.values()];
+    this.deferred.clear();
+    clearInterval(this.deferTimer); this.deferTimer = null;
+    if (this.isLinked()) {
+      for (const ev of list) if (Date.now() - ev.deferredAt <= DEFER_MAX_MS && this.safeRelevant(ev)) this.enqueue(ev);
+    }
+    this.onChange();
+  }
+
+  safeRelevant(ev) {
+    try { return !!this.stillRelevant(ev); } catch { return true; }
+  }
+
+  format(ev) {
+    if (ev.kind === 'monitor') {
+      const e = ev.state === 'ok' ? '🟢' : ev.state === 'error' ? '🔴' : '🟠';
+      return `${e} <b>${esc(ev.project)}</b>\n${esc(ev.text)}\n<i>${hhmm(ev.at)}</i>`;
+    }
+    const lines = [`${EMOJI[ev.status] || '⚪'} <b>${esc(ev.project)}</b> · ${LABEL[ev.status] || ev.status}`];
+    if (ev.text) lines.push(esc(ev.text));
+    lines.push(`<i>${ev.title ? '💬 ' + esc(ev.title) + ' · ' : ''}${hhmm(ev.at)}</i>`);
+    return lines.join('\n');
+  }
+
+  async sendNow(html) {
+    const t = this.t;
+    if (!t || !t.chatId) return;
+    await this.api('sendMessage', { chat_id: t.chatId, text: html, parse_mode: 'HTML', disable_web_page_preview: true });
+    t.lastSentAt = Date.now();
+    this.save();
+  }
+
+  async pump() {
+    if (this.sending) return;
+    this.sending = true;
+    try {
+      while (this.queue.length) {
+        const item = this.queue[0];
+        try {
+          await this.sendNow(item.text);
+          this.queue.shift();
+          if (this.lastError) { this.lastError = null; this.onChange(); }
+          await sleep(400);
+        } catch (e) {
+          item.tries++;
+          this.lastError = 'Не удалось отправить: ' + e.message;
+          this.onChange();
+          if (item.tries >= 4 || e.code === 400 || e.code === 403) this.queue.shift();
+          else await sleep(10000 * item.tries);
+        }
+      }
+    } finally {
+      this.sending = false;
+    }
+  }
+
+  async test() {
+    if (!this.isLinked()) return { ok: false, error: 'Бот ещё не привязан к чату' };
+    try {
+      await this.sendNow('🔔 <b>Проверка связи</b>\nЕсли видишь это сообщение, всё работает.');
+      this.onChange();
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, error: e.message };
+    }
+  }
+}
+
+module.exports = { Telegram };

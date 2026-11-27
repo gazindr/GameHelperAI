@@ -1,0 +1,601 @@
+'use strict';
+const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, screen, shell, clipboard } = require('electron');
+const { spawn } = require('child_process');
+const fs = require('fs');
+const path = require('path');
+const store = require('./src/store');
+const icons = require('./src/icons');
+const importer = require('./src/importer');
+const { Monitors, loadAll: loadMonitors } = require('./src/monitors');
+const R = require('./reporter/cgh');
+const { Telegram } = require('./src/telegram');
+const { Bridge } = require('./src/bridge');
+const claudeApp = require('./src/claudeapp');
+const { Updater } = require('./src/updater');
+
+/** Открыть адрес именно в Chrome пользователя (а не в браузере по умолчанию). */
+function openInChrome(url) {
+  const local = process.env.LOCALAPPDATA || '';
+  const candidates = [
+    path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    path.join(local, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+  ];
+  const exe = candidates.find(p => fs.existsSync(p));
+  if (!exe) { if (/^https:/.test(url)) shell.openExternal(url); return false; }
+  spawn(exe, [url], { detached: true, stdio: 'ignore' }).unref();
+  return true;
+}
+
+const START_HIDDEN = process.argv.includes('--hidden');
+const SCREENSHOT = (process.argv.find(a => a.startsWith('--screenshot=')) || '').split('=')[1];
+
+const APP_NAME = 'GameHelperAI';
+const LEGACY_ID = 'ClaudeGameHelper'; // так программа называлась раньше
+app.setName(APP_NAME);
+// данные Electron (вход в Яндекс и т.п.) остаются в старой папке, если она уже есть
+const LEGACY_USER_DATA = path.join(app.getPath('appData'), 'claude-game-helper');
+if (fs.existsSync(LEGACY_USER_DATA)) app.setPath('userData', LEGACY_USER_DATA);
+app.setAppUserModelId(APP_NAME);
+if (!SCREENSHOT && !app.requestSingleInstanceLock()) { app.quit(); process.exit(0); }
+
+let tray = null;
+let win = null;
+let quitting = false;
+let cfg = store.loadConfig();
+let model = null;
+let prevSessions = null; // id → {status,text}
+let prevMonitors = null; // id → последнее состояние (без «checking»)
+let monitors = null;
+let telegram = null;
+let bridge = null;
+let bridgeWasConnected = false;
+let updater = null;
+const toasts = [];
+
+const STATUS_LABEL = {
+  needs: 'Нужно твоё действие', working: 'В работе', done: 'Готово', error: 'Ошибка', idle: 'Ожидает',
+};
+
+// ───────────────────────── icons ─────────────────────────
+
+const trayImages = {};
+function trayImage(status, badge = false) {
+  const k = status + (badge ? '+badge' : '');
+  if (!trayImages[k]) {
+    const img = nativeImage.createEmpty();
+    img.addRepresentation({ scaleFactor: 1, buffer: icons.trayIcon(status, 16, badge) });
+    img.addRepresentation({ scaleFactor: 1.5, buffer: icons.trayIcon(status, 24, badge) });
+    img.addRepresentation({ scaleFactor: 2, buffer: icons.trayIcon(status, 32, badge) });
+    trayImages[k] = img;
+  }
+  return trayImages[k];
+}
+
+function ensureAppIcon() {
+  const dir = path.join(__dirname, 'assets');
+  fs.mkdirSync(dir, { recursive: true });
+  const ico = path.join(dir, 'icon.ico');
+  const png = path.join(dir, 'icon.png');
+  if (!fs.existsSync(ico)) fs.writeFileSync(ico, icons.appIconICO());
+  if (!fs.existsSync(png)) fs.writeFileSync(png, icons.appIconPNG(256));
+  return png;
+}
+
+// ───────────────────────── state ─────────────────────────
+
+function refresh() {
+  let sessions;
+  try { sessions = store.loadSessions(); } catch { return; }
+  for (const s of sessions) { try { s.desktopId = claudeApp.desktopId(s.id); } catch {} }
+  model = store.buildModel(sessions, cfg);
+  model.monitors = loadMonitors().sort((a, b) => (b.builtin ? 1 : 0) - (a.builtin ? 1 : 0) || String(a.title).localeCompare(b.title));
+  const monAttention = model.monitors.some(m => m.state === 'login' || m.state === 'alert');
+  if (monAttention && model.overall !== 'needs') model.overall = 'needs';
+  else if (model.monitors.some(m => m.state === 'ok') && (model.overall === 'idle' || model.overall === 'working')) model.overall = 'done';
+  detectChanges(sessions);
+  detectMonitorChanges(model.monitors);
+  updateTray();
+  if (win && !win.isDestroyed()) win.webContents.send('state', publicState());
+}
+
+function publicState() {
+  return {
+    ...model,
+    settings: { notifications: cfg.notifications, sound: cfg.sound, autostart: cfg.autostart, notifyDone: cfg.notifyDone },
+    telegram: telegram ? telegram.publicState() : { configured: false },
+    bridge: bridge ? bridge.publicState() : { connected: false },
+    update: updater ? updater.publicState() : null,
+  };
+}
+
+/** Перерисовать окно без пересборки модели (прогресс обновления и т.п.). */
+function pushState() {
+  if (model && win && !win.isDestroyed()) win.webContents.send('state', publicState());
+}
+
+/** Текст для команды /status в Telegram. */
+function statusSummary() {
+  const esc = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  if (!model) return 'Нет данных';
+  const out = [];
+  const block = (title, list) => {
+    if (!list.length) return;
+    out.push(`<b>${title}</b>`);
+    for (const p of list.slice(0, 10)) out.push(`• <b>${esc(p.name)}</b> — ${esc(p.text)}`);
+    out.push('');
+  };
+  block('🟠 Ждут тебя', model.projects.filter(p => p.status === 'needs' || p.status === 'error'));
+  block('🔵 В работе', model.projects.filter(p => p.status === 'working'));
+  block('🟢 Готово, ещё не смотрел', model.projects.filter(p => p.status === 'done' && p.unseen));
+  for (const m of model.monitors || []) {
+    const e = m.state === 'ok' ? '🟢' : m.state === 'wait' || m.state === 'checking' ? '📡' : '🟠';
+    out.push(`${e} <b>${esc(m.title)}</b>: ${esc(m.text)}`);
+  }
+  return out.join('\n').trim() || 'Всё спокойно: никто ничего не ждёт и ничего не делает.';
+}
+
+function detectChanges(sessions) {
+  const next = new Map(sessions.map(s => [s.id, { status: s.status, text: s.text, updatedAt: s.updatedAt }]));
+  if (prevSessions) {
+    for (const s of sessions) {
+      const prev = prevSessions.get(s.id);
+      if (s.ended || s.quiet || (cfg.muted && cfg.muted[s.projectKey])) continue;
+      const becameNeeds = (s.status === 'needs' || s.status === 'error') &&
+        (!prev || prev.status !== s.status || prev.text !== s.text);
+      // «готово» от повторяющихся задач (cron) и из импорта не уведомляем — это шум
+      const becameDone = s.status === 'done' && prev && prev.status !== 'done' && !s.recurring && s.source !== 'import' && s.source !== 'user';
+      if (becameNeeds || becameDone) {
+        if (becameNeeds || cfg.notifyDone) notify(s);
+        if (telegram) telegram.notify({ kind: 'session', id: s.id, status: s.status, project: s.project, text: s.text, title: s.title, at: s.updatedAt });
+      }
+    }
+  }
+  prevSessions = next;
+}
+
+/** Отложенное сообщение ещё имеет смысл: статус не сменился и «готово» ты не открывал. */
+function telegramStillRelevant(ev) {
+  if (ev.kind === 'monitor') return prevMonitors ? prevMonitors.get(ev.id) === ev.state : true;
+  const cur = prevSessions && prevSessions.get(ev.id);
+  if (!cur) return false; // сессию убрали из списка
+  if (cur.status !== ev.status || cur.text !== ev.text) return false;
+  if (ev.status === 'done' && (cfg.seen[ev.id] || 0) >= (ev.at || 0)) return false;
+  return true;
+}
+
+const MON_TOAST = {
+  ok: { status: 'done', label: 'Доступно' },
+  login: { status: 'needs', label: 'Нужен вход' },
+  alert: { status: 'needs', label: 'Внимание' },
+};
+
+function detectMonitorChanges(list) {
+  const next = new Map(prevMonitors || []);
+  for (const m of list) {
+    if (m.state === 'checking') continue;
+    const prev = prevMonitors && prevMonitors.get(m.id);
+    if (prevMonitors && prev !== m.state && MON_TOAST[m.state]) {
+      const t = MON_TOAST[m.state];
+      notify({ status: t.status, label: t.label, text: m.text, project: m.title, projectKey: 'monitor:' + m.id }, true);
+      if (telegram) telegram.notify({ kind: 'monitor', id: m.id, state: m.state, project: m.title + (m.subtitle ? ' · ' + m.subtitle : ''), text: m.text, at: m.checkedAt });
+    }
+    next.set(m.id, m.state);
+  }
+  prevMonitors = next;
+}
+
+let watchTimer = null;
+function scheduleRefresh() {
+  clearTimeout(watchTimer);
+  watchTimer = setTimeout(refresh, 120);
+}
+
+function startWatching() {
+  store.ensureDirs();
+  fs.mkdirSync(R.MON_DIR, { recursive: true });
+  for (const dir of [store.SESS_DIR, R.MON_DIR]) {
+    try { fs.watch(dir, { persistent: true }, scheduleRefresh); } catch (e) { /* остаётся опрос */ }
+  }
+  setInterval(refresh, 5000);
+  // сессии без хуков (открытые до установки) подтягиваем из транскриптов
+  setInterval(runImport, 60000);
+}
+
+function runImport() {
+  try { if (importer.importAll()) scheduleRefresh(); } catch (e) { console.error('import', e); }
+}
+
+// ───────────────────────── tray ─────────────────────────
+
+function trayTooltip() {
+  const c = model ? model.counts : {};
+  const parts = [];
+  if (c.needs) parts.push(`${c.needs} ждут тебя`);
+  if (c.error) parts.push(`${c.error} с ошибкой`);
+  if (c.working) parts.push(`${c.working} в работе`);
+  if (c.done) parts.push(`${c.done} готово`);
+  if (c.unseen) parts.push(`${c.unseen} ${c.unseen === 1 ? 'новое' : 'новых'} — не смотрел`);
+  return APP_NAME + (parts.length ? '\n' + parts.join(' · ') : '\nВсё спокойно');
+}
+
+function unseenCount() { return model && model.counts ? model.counts.unseen || 0 : 0; }
+
+function updateTray() {
+  updateOverlay();
+  if (!tray) return;
+  const overall = model ? model.overall : 'idle';
+  // зелёная точка в углу, если готовое не смотрел, а основной цвет уже занят другим статусом
+  tray.setImage(trayImage(overall, unseenCount() > 0 && overall !== 'done'));
+  tray.setToolTip(trayTooltip());
+  tray.setContextMenu(buildTrayMenu());
+}
+
+function buildTrayMenu() {
+  const items = [{ label: 'Открыть', click: () => showWindow() }];
+  const up = updater && updater.publicState();
+  if (up && up.status === 'available') items.push({ label: `⬆  Обновить до версии ${up.latest}`, click: () => { showWindow(); updater.install(); } });
+  items.push({ type: 'separator' });
+  const top = model ? model.projects.slice(0, 8) : [];
+  for (const p of top) {
+    const mark = { needs: '🟠', working: '🔵', done: '🟢', error: '🔴', idle: '⚪' }[p.status] || '⚪';
+    const fresh = p.unseen && !p.muted ? '  • новое' : '';
+    items.push({ label: `${mark}  ${p.name} — ${STATUS_LABEL[p.status]}${fresh}`, click: () => showWindow(p.key) });
+  }
+  if (top.length) items.push({ type: 'separator' });
+  items.push(
+    { label: 'Уведомления', type: 'checkbox', checked: cfg.notifications, click: m => setSetting('notifications', m.checked) },
+    { label: 'Звук', type: 'checkbox', checked: cfg.sound, click: m => setSetting('sound', m.checked) },
+    { label: 'Запускать вместе с Windows', type: 'checkbox', checked: cfg.autostart, click: m => setSetting('autostart', m.checked) },
+    { type: 'separator' },
+    { label: 'Выход', click: () => { quitting = true; app.quit(); } },
+  );
+  return Menu.buildFromTemplate(items);
+}
+
+// ───────────────────────── window ─────────────────────────
+
+/** Значок на кнопке программы в панели задач: зелёная точка, пока есть непросмотренное «Готово». */
+let overlayOn = null;
+function updateOverlay() {
+  if (!win || win.isDestroyed() || process.platform !== 'win32') return;
+  const n = unseenCount();
+  const on = n > 0;
+  if (on === overlayOn) return;
+  overlayOn = on;
+  win.setOverlayIcon(on ? trayImage('done') : null, on ? `Готово, не смотрел: ${n}` : '');
+}
+
+function createWindow() {
+  const b = cfg.bounds || {};
+  win = new BrowserWindow({
+    width: b.width || 500,
+    height: b.height || 760,
+    x: b.x, y: b.y,
+    minWidth: 400,
+    minHeight: 460,
+    show: false,
+    backgroundColor: '#0d0e12',
+    icon: ensureAppIcon(),
+    title: APP_NAME,
+    titleBarStyle: 'hidden',
+    titleBarOverlay: { color: '#0d0e12', symbolColor: '#8b90a0', height: 44 },
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+  win.setMenuBarVisibility(false);
+  win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+  win.on('close', e => {
+    if (!quitting && !SCREENSHOT) { e.preventDefault(); win.hide(); }
+  });
+  const saveBounds = () => {
+    if (!win.isMinimized() && !win.isMaximized()) { cfg.bounds = win.getBounds(); persist(); }
+  };
+  win.on('resized', saveBounds);
+  win.on('moved', saveBounds);
+  win.webContents.on('did-finish-load', () => win.webContents.send('state', publicState()));
+  overlayOn = null;
+  win.on('show', () => { overlayOn = null; updateOverlay(); });
+}
+
+function showWindow(focusKey) {
+  if (!win || win.isDestroyed()) createWindow();
+  const doShow = () => {
+    if (win.isMinimized()) win.restore();
+    win.show(); win.focus();
+    if (focusKey) win.webContents.send('focus-project', focusKey);
+  };
+  if (win.webContents.isLoading()) win.webContents.once('did-finish-load', doShow); else doShow();
+}
+
+// ───────────────────────── toasts ─────────────────────────
+
+const TOAST_W = 384, TOAST_H = 112, TOAST_GAP = 10, TOAST_MAX = 4;
+
+function notify(s) {
+  if (!cfg.notifications) return;
+  if (win && win.isVisible() && win.isFocused()) return; // и так всё видно
+  const payload = {
+    status: s.status,
+    label: s.label || STATUS_LABEL[s.status],
+    project: s.project,
+    text: s.text,
+    key: s.projectKey,
+    sound: cfg.sound,
+  };
+  while (toasts.length >= TOAST_MAX) closeToast(toasts[0]);
+  const t = new BrowserWindow({
+    width: TOAST_W, height: TOAST_H,
+    frame: false, transparent: true, resizable: false, movable: false,
+    alwaysOnTop: true, skipTaskbar: true, focusable: false, show: false,
+    hasShadow: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true, sandbox: true,
+      autoplayPolicy: 'no-user-gesture-required',
+    },
+  });
+  t.setAlwaysOnTop(true, 'screen-saver');
+  t.payload = payload;
+  toasts.push(t);
+  layoutToasts();
+  t.loadFile(path.join(__dirname, 'renderer', 'toast.html'));
+  t.webContents.once('did-finish-load', () => { t.webContents.send('toast', payload); t.showInactive(); });
+  t.on('closed', () => {
+    const i = toasts.indexOf(t);
+    if (i >= 0) toasts.splice(i, 1);
+    layoutToasts();
+  });
+}
+
+function layoutToasts() {
+  const wa = screen.getPrimaryDisplay().workArea;
+  let y = wa.y + wa.height - 12;
+  for (let i = toasts.length - 1; i >= 0; i--) {
+    const t = toasts[i];
+    if (t.isDestroyed()) continue;
+    y -= TOAST_H;
+    t.setBounds({ x: wa.x + wa.width - TOAST_W - 12, y, width: TOAST_W, height: TOAST_H });
+    y -= TOAST_GAP;
+  }
+}
+
+function closeToast(t) {
+  if (t && !t.isDestroyed()) t.close();
+  const i = toasts.indexOf(t);
+  if (i >= 0) toasts.splice(i, 1);
+}
+
+// ───────────────────────── settings & actions ─────────────────────────
+
+function persist() { try { store.saveConfig(cfg); } catch {} }
+
+function applyAutostart() {
+  const args = app.isPackaged ? ['--hidden'] : [path.resolve(__dirname), '--hidden'];
+  // убрать автозапуск под старым именем, чтобы не было двух записей
+  app.setLoginItemSettings({ openAtLogin: false, name: LEGACY_ID, path: process.execPath, args });
+  app.setLoginItemSettings({ openAtLogin: cfg.autostart, name: APP_NAME, path: process.execPath, args });
+}
+
+function setSetting(key, value) {
+  cfg[key] = value;
+  persist();
+  if (key === 'autostart') applyAutostart();
+  refresh();
+}
+
+function markSeen(ids) {
+  const now = Date.now();
+  for (const id of ids) cfg.seen[id] = now;
+  // не копим ключи удалённых сессий
+  const alive = new Set(store.loadSessions().map(s => s.id));
+  for (const id of Object.keys(cfg.seen)) if (!alive.has(id)) delete cfg.seen[id];
+  persist();
+  refresh();
+}
+
+ipcMain.handle('state:get', () => (model ? publicState() : null));
+
+ipcMain.handle('action', async (e, a) => {
+  switch (a && a.type) {
+    case 'tg-set-token':
+      return telegram ? telegram.setToken(a.token) : { ok: false, error: 'Программа ещё запускается' };
+    case 'tg-test':
+      return telegram ? telegram.test() : { ok: false };
+    case 'tg-disconnect':
+      if (telegram) telegram.disconnect();
+      return { ok: true };
+    case 'tg-pref':
+      if (telegram) telegram.setPref(a.key, a.value);
+      return { ok: true };
+    case 'tg-open-botfather':
+      shell.openExternal('https://t.me/BotFather');
+      return { ok: true };
+    case 'tg-open-link': {
+      const link = telegram && telegram.publicState().pairLink;
+      if (link && /^https:\/\/t\.me\/\w+\?start=\d{6}$/.test(link)) shell.openExternal(link);
+      return { ok: !!link };
+    }
+    case 'open-folder':
+      if (a.path) shell.openPath(a.path.replace(/\//g, path.sep));
+      break;
+    case 'open-claude': {
+      // открыть эту сессию во вкладке Code приложения Claude
+      const link = claudeApp.deepLink(claudeApp.desktopId(a.id, { force: true }));
+      if (!link) return { ok: false, error: 'Эта сессия не найдена в приложении Claude' };
+      await shell.openExternal(link);
+      return { ok: true };
+    }
+    case 'upload-done': {
+      // пользователь загрузил билд на площадку → сессия «готово»
+      const s = R.loadSession(a.id);
+      if (s && s.action && s.action.type === 'upload') {
+        const platform = s.action.platform;
+        R.setStatus(s, 'done', platform ? `Билд загружен на ${platform}` : 'Билд загружен', 'user');
+        s.action = null;
+        R.saveSession(s);
+        markSeen([s.id]);
+      }
+      break;
+    }
+    case 'remove-session':
+      store.removeSession(a.id); refresh();
+      break;
+    case 'remove-project': {
+      const p = model && model.projects.find(x => x.key === a.key);
+      if (p) p.sessions.forEach(s => store.removeSession(s.id));
+      refresh();
+      break;
+    }
+    case 'mark-seen':
+      markSeen(a.ids || []);
+      break;
+    case 'mark-all-seen':
+      markSeen(model ? model.projects.flatMap(p => p.sessions.map(s => s.id)) : []);
+      break;
+    case 'set-setting':
+      setSetting(a.key, !!a.value);
+      break;
+    case 'toggle-mute':
+      cfg.muted = cfg.muted || {};
+      if (cfg.muted[a.key]) delete cfg.muted[a.key]; else cfg.muted[a.key] = true;
+      persist(); refresh();
+      break;
+    case 'monitor-check':
+      if (monitors) { monitors.requestCheck(a.id); refresh(); }
+      break;
+    case 'monitor-login': {
+      // в режиме Chrome входить нужно в самом Chrome; иначе — в окне программы
+      const m = monitors && cfg.monitors.find(x => x.id === a.id);
+      if (m && m.via === 'chrome') openInChrome('https://passport.yandex.ru/auth?retpath=' + encodeURIComponent('https://games.yandex.ru/console/'));
+      else if (monitors) monitors.login(a.id, win);
+      break;
+    }
+    case 'chrome-open-extensions':
+      return { ok: openInChrome('chrome://extensions/') };
+    case 'chrome-copy-path':
+      if (bridge) clipboard.writeText(bridge.publicState().extDir);
+      return { ok: true };
+    case 'chrome-open-folder':
+      if (bridge) shell.openPath(bridge.publicState().extDir);
+      return { ok: true };
+    case 'update-check':
+      if (updater) await updater.check(true);
+      return { ok: true };
+    case 'update-install':
+      return updater ? updater.install() : { ok: false };
+    case 'update-dismiss':
+      if (updater) updater.dismiss();
+      return { ok: true };
+    case 'update-open-page': {
+      const u = updater && updater.publicState().pageUrl;
+      if (u && /^https:\/\/github\.com\//.test(u)) shell.openExternal(u);
+      return { ok: !!u };
+    }
+    case 'monitor-remove': {
+      const builtin = monitors && cfg.monitors.some(m => m.id === a.id);
+      if (builtin) monitors.removeMonitor(a.id);
+      else fs.rmSync(path.join(R.MON_DIR, String(a.id).replace(/[^a-zA-Z0-9_-]/g, '') + '.json'), { force: true });
+      refresh();
+      break;
+    }
+  }
+  return true;
+});
+
+ipcMain.on('toast:click', e => {
+  const t = BrowserWindow.fromWebContents(e.sender);
+  const key = t && t.payload && t.payload.key;
+  showWindow(key);
+  closeToast(t);
+});
+
+ipcMain.on('toast:close', e => closeToast(BrowserWindow.fromWebContents(e.sender)));
+
+// ───────────────────────── lifecycle ─────────────────────────
+
+app.on('second-instance', () => showWindow());
+app.on('before-quit', () => { quitting = true; });
+app.on('window-all-closed', e => { /* живём в трее */ });
+
+app.whenReady().then(async () => {
+  ensureAppIcon();
+  try { store.pruneOld(); } catch {}
+  monitors = new Monitors(cfg, persist);
+  telegram = new Telegram(cfg, persist, scheduleRefresh, statusSummary, telegramStillRelevant);
+  runImport();
+  refresh();
+
+  if (SCREENSHOT) return takeScreenshot(SCREENSHOT);
+
+  tray = new Tray(trayImage(model.overall));
+  tray.on('click', () => (win && win.isVisible() && win.isFocused() ? win.hide() : showWindow()));
+  updateTray();
+  applyAutostart();
+  startWatching();
+  monitors.start();
+  telegram.start();
+  bridge = new Bridge(cfg, persist, {
+    tasks: () => monitors.chromeTasks(),
+    result: body => { monitors.applyChromeResult(body); scheduleRefresh(); },
+    seen: () => { if (!bridgeWasConnected) { bridgeWasConnected = true; scheduleRefresh(); } },
+  });
+  bridge.start();
+  updater = new Updater({
+    onChange: () => { pushState(); updateTray(); },
+    onFound: version => notify({
+      status: 'done', label: 'Есть обновление', project: APP_NAME,
+      text: `Вышла версия ${version}. Открой программу и нажми «Обновить».`, projectKey: null,
+    }),
+    relaunch: () => {
+      // после обновления окно показываем, даже если программа стартовала скрытой
+      app.relaunch({ args: process.argv.slice(1).filter(a => a !== '--hidden') });
+      quitting = true;
+      app.exit(0);
+    },
+  });
+  updater.start();
+  setInterval(() => {
+    monitors.checkChromeAlive(bridge.lastSeenAt);
+    if (bridgeWasConnected && !bridge.connected()) { bridgeWasConnected = false; scheduleRefresh(); }
+  }, 60000);
+  createWindow();
+  if (!START_HIDDEN) win.once('ready-to-show', () => showWindow());
+});
+
+// Служебный режим: отрисовать окно и сохранить PNG (для проверки дизайна).
+async function takeScreenshot(file) {
+  createWindow();
+  win.showInactive();
+  await new Promise(r => win.webContents.once('did-finish-load', r));
+  await new Promise(r => setTimeout(r, 1200));
+  const img = await win.webContents.capturePage();
+  fs.writeFileSync(file, img.toPNG());
+  const expand = (process.argv.find(a => a.startsWith('--expand=')) || '').split('=')[1];
+  if (expand) {
+    const p = model.projects.find(x => x.name === expand);
+    if (p) win.webContents.send('focus-project', p.key);
+    await new Promise(r => setTimeout(r, 900));
+    fs.writeFileSync(file.replace(/\.png$/, '-expanded.png'), (await win.webContents.capturePage()).toPNG());
+  }
+  if (process.argv.includes('--toast')) {
+    notifyForce();
+    await new Promise(r => setTimeout(r, 1500));
+    const t = toasts[toasts.length - 1];
+    if (t) fs.writeFileSync(file.replace(/\.png$/, '-toast.png'), (await t.webContents.capturePage()).toPNG());
+  }
+  quitting = true;
+  app.exit(0);
+}
+
+function notifyForce() {
+  const p = model.projects.find(x => x.status === 'needs') || model.projects[0];
+  if (!p) return;
+  cfg.notifications = true;
+  const s = p.sessions[0];
+  notify({ status: s.status, text: s.text, project: p.name, projectKey: p.key });
+}

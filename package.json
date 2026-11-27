@@ -1,0 +1,17 @@
+{
+  "name": "gamehelperai",
+  "version": "1.0.0",
+  "description": "Трей-программа: статусы AI-сессий по всем проектам",
+  "private": true,
+  "main": "main.js",
+  "updateRepo": "gazindr/GameHelperAI",
+  "scripts": {
+    "start": "electron .",
+    "setup": "node scripts/setup.js",
+    "uninstall-hooks": "node scripts/setup.js --uninstall",
+    "release": "node scripts/release.js"
+  },
+  "devDependencies": {
+    "electron": "^45.5.0"
+  }
+}
