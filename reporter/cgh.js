@@ -395,10 +395,18 @@ function allSessions() {
   } catch { return []; }
 }
 
-/** Ищет сессию, из которой Claude вызвал команду. */
+/** Ищет сессию, из которой агент вызвал команду. */
 function findCurrentSession(opts) {
-  const explicit = opts.session || process.env.CGH_SESSION_ID || process.env.CLAUDE_SESSION_ID || process.env.CLAUDE_CODE_SESSION_ID;
-  if (explicit) return loadSession(explicit) || newSession(safeId(explicit), opts.cwd);
+  // Codex отдаёт id своего чата в CODEX_THREAD_ID — это тот же session_id, что приходит в хуки
+  const codexThread = process.env.CODEX_THREAD_ID ? safeId(process.env.CODEX_THREAD_ID) : '';
+  const explicit = opts.session || process.env.CGH_SESSION_ID || process.env.CLAUDE_SESSION_ID
+    || process.env.CLAUDE_CODE_SESSION_ID || codexThread;
+  if (explicit) {
+    const rec = loadSession(explicit) || newSession(safeId(explicit), opts.cwd);
+    // карточка должна знать, что она из Codex, даже если хук ещё ни разу не сработал
+    if (codexThread && safeId(explicit) === codexThread && !rec.agent) rec.agent = 'codex';
+    return rec;
+  }
   const cwd = opts.cwd || process.cwd();
   const key = projectInfo(cwd).projectKey;
   const list = allSessions().filter(s => !s.ended).sort((a, b) => b.updatedAt - a.updatedAt);
