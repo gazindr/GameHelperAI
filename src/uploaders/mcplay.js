@@ -122,8 +122,8 @@ function plan(g) {
 }
 
 // ───────── загрузка архива по частям ─────────
-async function uploadChunks(jar, file, bytes, progress) {
-  const init = await api(jar, 'POST', 'uploads', { json: { filename: 'build.zip', size: bytes, mime_type: 'application/zip' } });
+async function uploadChunks(jar, file, bytes, progress, name) {
+  const init = await api(jar, 'POST', 'uploads', { json: { filename: name, size: bytes, mime_type: 'application/zip' } });
   const id = init && init.upload_id;
   if (!id) throw new Error('MCPlay не начал загрузку (нет upload_id)');
   const size = Number(init.chunk_size) || 1048576;
@@ -170,7 +170,9 @@ async function upload({ job, conf, platforms, progress }) {
     }
     const user = await api(jar, 'GET', 'auth/user').catch(() => null);
     progress(`MCPlay: загружаю архив в версию ${v.version} (${C.mb(build.bytes)})`);
-    const uploadId = await uploadChunks(jar, build.zip, build.bytes, progress);
+    // имя архива видно в кабинете: берём имя zip-билда, у папки — её имя
+    const name = (/\.zip$/i.test(job.build) ? require('path').basename(job.build) : require('path').basename(job.build) + '.zip').replace(/[^\w.() -]+/g, '_');
+    const uploadId = await uploadChunks(jar, build.zip, build.bytes, progress, name);
     progress('MCPlay: прикрепляю архив к версии');
     await api(jar, 'POST', `auth/games/${g.id}/versions/${v.id}/archive`, {
       json: { upload_id: uploadId, uploaded_by_user_id: (user && (user.id || (user.user && user.user.id))) ?? null }, timeout: 10 * 60 * 1000,
