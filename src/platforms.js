@@ -32,7 +32,7 @@ const GOOGLE_RE = /^https:\/\/accounts\.google\.com\//i;
 const DEFAULTS = [
   { id: 'yandex', title: 'Яндекс Игры', url: 'https://games.yandex.ru/console/', partition: 'persist:yandex' },
   { id: 'crazygames', title: 'CrazyGames', url: 'https://developer.crazygames.com/' },
-  { id: 'poki', title: 'Poki', url: 'https://developers.poki.com/' },
+  { id: 'poki', title: 'Poki', url: 'https://app.poki.dev/' }, // developers.poki.com — лендинг, кабинет здесь
   { id: 'playgama', title: 'Playgama', url: '' },
   { id: 'mcplay', title: 'MCPlay', url: '' },
 ];
@@ -213,6 +213,17 @@ class Platforms {
     const { c, a } = this.account(id, accId);
     if (!c.url) throw new Error('Сначала укажи адрес кабинета');
     via = via || (a.profile || a.mode === 'chrome' ? 'chrome' : 'app');
+    const up = uploaders.get(id);
+    if (up && up.ownLogin) {
+      // у площадки свой вход для загрузки (OAuth, как у её официальной утилиты)
+      if (via === 'chrome' && !a.profile) a.profile = 'Default';
+      if (via === 'app') a.profile = '';
+      this.save();
+      up.signIn({ ...c, account: a }, this, text => this.setLogin(id, a.id, { state: 'waiting', text, via }))
+        .then(() => this.check(id, a.id))
+        .catch(e => this.setLogin(id, a.id, { state: 'error', text: e.message || String(e), via }));
+      return;
+    }
     if (via === 'chrome') {
       if (!a.profile) a.profile = 'Default';
       const urls = [c.url];
@@ -250,6 +261,8 @@ class Platforms {
   /** Проверить вход аккаунта. Возвращает {state, text}. */
   async check(id, accId) {
     const { c, a } = this.account(id, accId);
+    const up = uploaders.get(id);
+    if (up && up.ownLogin) return this.setLogin(id, a.id, { ...up.loginState(a), via: a.mode });
     if (!c.url) return this.setLogin(id, a.id, { state: 'error', text: 'Не указан адрес кабинета' });
     this.setLogin(id, a.id, { state: 'checking', text: 'Проверяю…', via: a.mode });
     let r;
@@ -344,6 +357,8 @@ class Platforms {
    */
   async importLogin(id, accId) {
     const { c, a } = this.account(id, accId);
+    const own = uploaders.get(id);
+    if (own && own.ownLogin) return this.check(id, a.id); // «Я вошёл»: вход уже пришёл сам
     if (!c.url) throw new Error('Сначала укажи адрес кабинета');
     const profile = a.profile || 'Default';
     const title = this.profileTitle(profile);
@@ -460,14 +475,31 @@ class Platforms {
       const up = uploaders.get(job.platform);
       if (!up) throw new Error(`Автозагрузка на ${c.title} ещё не настроена (аккаунт ${a.name})`);
       if (!up.modes.includes(a.mode)) throw new Error(`Автозагрузка на ${c.title} пока работает только через ${up.modes.map(m => m === 'app' ? 'окно программы' : 'Chrome').join(' или ')}`);
-      const login = await this.check(job.platform, a.id);
-      if (login.state !== 'ok') throw new Error(`Нет входа в ${c.title}, аккаунт ${a.name} (${login.text}). Открой «Площадки» и войди`);
+      if (!up.ownLogin) {
+        const login = await this.check(job.platform, a.id);
+        if (login.state !== 'ok') throw new Error(`Нет входа в ${c.title}, аккаунт ${a.name} (${login.text}). Открой «Площадки» и войди`);
+      }
       const conf = { ...c, account: a, mode: a.mode, partition: a.partition, profile: this.taskProfile(a) };
-      const result = await up.upload({ job, conf, platforms: this, progress: text => write({ progress: text }) });
-      write({ state: 'done', finishedAt: Date.now(), result: { account: a.name, ...(result || {}) }, progress: 'Загружено в черновик' });
+      // нужен шаг пользователя (подтвердить вход) — сессия становится оранжевой, потом снова синей
+      const ask = text => this.sessionStatus(job, 'needs', text);
+      const resume = () => this.sessionStatus(job, 'working', `Загружаю билд: ${c.title}`);
+      const result = await up.upload({ job, conf, platforms: this, progress: text => write({ progress: text }), ask, resume });
+      if (up.ownLogin) this.check(job.platform, a.id).catch(() => {});
+      write({ state: 'done', finishedAt: Date.now(), result: { account: a.name, ...(result || {}) }, progress: job.dryRun ? 'Проверено, не загружал' : 'Загружено в черновик' });
     } catch (e) {
       write({ state: 'failed', finishedAt: Date.now(), error: e.message || String(e) });
     }
+  }
+
+  /** Статус сессии Claude, которая поставила загрузку (видно в трее). */
+  sessionStatus(job, status, text) {
+    try {
+      const rec = job.session && R.loadSession(job.session);
+      if (!rec) return;
+      R.setStatus(rec, status, R.clean(text, 100), 'gamehelper');
+      R.saveSession(rec);
+      this.onChange();
+    } catch {}
   }
 
   start() {

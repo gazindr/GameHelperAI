@@ -386,9 +386,10 @@ function handleHook(input) {
 
 function parseArgs(argv) {
   const opts = {}; const rest = [];
-  const keys = { '--session': 'session', '--cwd': 'cwd', '--answer': 'answer', '--upload': 'upload', '--build': 'build', '--game': 'game', '--wait': 'wait', '--account': 'account' };
+  const keys = { '--session': 'session', '--cwd': 'cwd', '--answer': 'answer', '--upload': 'upload', '--build': 'build', '--game': 'game', '--wait': 'wait', '--account': 'account', '--target': 'target' };
   for (let i = 0; i < argv.length; i++) {
-    if (keys[argv[i]]) opts[keys[argv[i]]] = argv[++i];
+    if (argv[i] === '--dry-run') opts.dryRun = true; // флаг без значения
+    else if (keys[argv[i]]) opts[keys[argv[i]]] = argv[++i];
     else rest.push(argv[i]);
   }
   return { opts, rest };
@@ -447,7 +448,9 @@ function cmdSet(argv) {
 
 // ───────────────────────── upload mode ─────────────────────────
 // Автозагрузка билда в черновик площадки — её делает программа GameHelperAI под своим входом.
-//   node cgh.js upload <yandex|crazygames|poki|playgama|mcplay> "<архив или папка билда>" [--game <id или ссылка>] [--account <имя>] [--wait <сек>]
+//   node cgh.js upload <yandex|crazygames|poki|playgama|mcplay> "<архив или папка билда>" [--game <id или ссылка>] [--account <имя>] [--target ab|draft] [--dry-run] [--wait <сек>]
+// --dry-run: только проверить вход, игру и архив — на площадку ничего не уходит.
+// Яндекс Игры: --target обязателен — куда грузить (A/B-тест билдов или черновик), спроси пользователя.
 // Если на площадке несколько аккаунтов, берётся тот, к которому в «Площадках» привязан проект.
 // Печатает результат и завершается с кодом 0 (загружено) или 1 (не вышло — загрузить вручную).
 const UPLOADS_DIR = path.join(ROOT, 'uploads');
@@ -464,14 +467,22 @@ function cmdUpload(argv) {
   if (!alive || Date.now() - alive.t > 90 * 1000) fail('программа GameHelperAI не запущена');
   const buildPath = path.resolve(build);
   if (!fs.existsSync(buildPath)) fail('нет файла билда ' + buildPath);
+  const target = String(opts.target || '').toLowerCase();
+  if (target && !['ab', 'draft'].includes(target)) fail('--target бывает ab (A/B-тест билдов) или draft (черновик)');
+  if (String(platform).toLowerCase() === 'yandex' && !target) {
+    fail('для Яндекс Игр спроси пользователя, куда загрузить билд: в A/B-тест билдов или в черновик, и повтори с --target ab или --target draft');
+  }
 
   const rec = findCurrentSession(opts);
   const job = {
     id: Date.now().toString(36) + '-' + crypto.randomBytes(3).toString('hex'),
     platform: String(platform).toLowerCase(), build: buildPath, game: opts.game || '',
     account: opts.account || '', // какой аккаунт площадки; без него — тот, к которому привязан проект
+    target, // Яндекс: ab — в A/B-тест билдов, draft — в черновик
+    dryRun: !!opts.dryRun, // только проверить вход, игру и билд, ничего не загружать
     session: rec.id, cwd: opts.cwd || process.cwd(),
-    projectKey: rec.projectKey || projectInfo(opts.cwd || process.cwd()).projectKey,
+    // проект билда: явный --cwd важнее проекта сессии
+    projectKey: opts.cwd ? projectInfo(opts.cwd).projectKey : rec.projectKey || projectInfo(process.cwd()).projectKey,
     state: 'queued', createdAt: Date.now(),
   };
   fs.mkdirSync(UPLOADS_DIR, { recursive: true });
@@ -488,6 +499,10 @@ function cmdUpload(argv) {
     if (j.progress && j.progress !== last) { last = j.progress; console.log('… ' + j.progress); }
     if (j.state === 'done') {
       const r = j.result || {};
+      if (r.dryRun) {
+        console.log('ПРОВЕРЕНО, НЕ ЗАГРУЖАЛ: ' + job.platform + (r.account ? ' (аккаунт ' + r.account + ')' : '') + (r.game ? ', игра ' + r.game : '') + (r.version ? ', версия ' + r.version : ''));
+        process.exit(0);
+      }
       console.log('ЗАГРУЖЕНО в черновик: ' + job.platform + (r.account ? ' (аккаунт ' + r.account + ')' : '') + (r.version ? ', версия ' + r.version : '') + (r.url ? ' — ' + r.url : ''));
       process.exit(0);
     }
