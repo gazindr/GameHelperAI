@@ -16,12 +16,11 @@
  * Токены хранятся зашифрованными (src/secrets), по одному набору на аккаунт.
  */
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
 const http = require('http');
-const { execFile } = require('child_process');
 const { BrowserWindow } = require('electron');
 const secrets = require('../secrets');
+const zip = require('./zip');
 
 const API = 'https://devs-api.poki.io';
 const AUTH = 'https://auth.poki.io';
@@ -258,59 +257,7 @@ async function resolveGame(job, conf, creds, platforms) {
 }
 
 // ───────── билд ─────────
-/** Имена файлов в zip (центральный каталог), без распаковки. */
-function zipEntries(file) {
-  const fd = fs.openSync(file, 'r');
-  try {
-    const size = fs.fstatSync(fd).size;
-    const tailLen = Math.min(size, 66000);
-    const tail = Buffer.alloc(tailLen);
-    fs.readSync(fd, tail, 0, tailLen, size - tailLen);
-    const eocd = tail.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
-    if (eocd < 0) throw new Error('файл не похож на zip');
-    let cdSize = tail.readUInt32LE(eocd + 12), cdOff = tail.readUInt32LE(eocd + 16);
-    if (cdOff === 0xffffffff) throw new Error('zip64 не поддерживается');
-    const cd = Buffer.alloc(cdSize);
-    fs.readSync(fd, cd, 0, cdSize, cdOff);
-    const names = [];
-    for (let p = 0; p + 46 <= cd.length && cd.readUInt32LE(p) === 0x02014b50;) {
-      const n = cd.readUInt16LE(p + 28), x = cd.readUInt16LE(p + 30), c = cd.readUInt16LE(p + 32);
-      names.push(cd.slice(p + 46, p + 46 + n).toString('utf8').replace(/\\/g, '/'));
-      p += 46 + n + x + c;
-    }
-    return names;
-  } finally { fs.closeSync(fd); }
-}
-
-function zipDir(dir) {
-  const out = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'cgh-poki-')), 'build.zip');
-  const tar = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
-  const items = fs.readdirSync(dir);
-  return new Promise((resolve, reject) => {
-    execFile(tar, ['-a', '-c', '-f', out, '-C', dir, ...items], { windowsHide: true, timeout: 10 * 60 * 1000 }, err => {
-      if (err) reject(new Error('Не получилось упаковать папку билда в zip: ' + err.message));
-      else resolve(out);
-    });
-  });
-}
-
-async function prepareBuild(build) {
-  const st = fs.statSync(build);
-  let zip = build, temp = null;
-  if (st.isDirectory()) {
-    if (!fs.existsSync(path.join(build, 'index.html'))) throw new Error('В папке билда нет index.html: ' + build);
-    zip = temp = await zipDir(build);
-  } else if (!/\.zip$/i.test(build)) {
-    throw new Error('Билд для Poki — zip-архив или папка с index.html');
-  }
-  let names;
-  try { names = zipEntries(zip); } catch (e) { throw new Error('Не читается архив билда: ' + e.message); }
-  if (!names.includes('index.html')) {
-    const nested = names.find(n => /(^|\/)index\.html$/i.test(n));
-    throw new Error('В корне архива нет index.html' + (nested ? ` (есть ${nested} — упакуй содержимое папки, а не саму папку)` : ''));
-  }
-  return { zip, temp, bytes: fs.statSync(zip).size };
-}
+const prepareBuild = build => zip.prepareBuild(build, 'Poki', 'cgh-poki-');
 
 // ───────── загрузка ─────────
 async function upload({ job, conf, platforms, progress, ask = () => {}, resume = () => {} }) {
@@ -366,8 +313,8 @@ async function upload({ job, conf, platforms, progress, ask = () => {}, resume =
     if (state === 'error') throw new Error(`Poki принял билд (версия ${label}), но обработка закончилась ошибкой — посмотри версию в кабинете: ${preview}`);
     return { url: preview, version: label + (state === 'done' ? '' : ` (Poki ещё обрабатывает: ${state})`), game: game.title || game.id };
   } finally {
-    if (build.temp) fs.rm(path.dirname(build.temp), { recursive: true, force: true }, () => {});
+    zip.cleanup(build);
   }
 }
 
-module.exports = { modes: ['app', 'chrome'], ownLogin: true, signIn, loginState, upload, _test: { zipEntries, parseGame, jwtExp, norm, similarity } };
+module.exports = { modes: ['app', 'chrome'], ownLogin: true, signIn, loginState, upload, _test: { zipEntries: zip.zipEntries, parseGame, jwtExp, norm, similarity } };

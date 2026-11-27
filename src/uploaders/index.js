@@ -15,7 +15,7 @@
  * вручную, а мы посмотрим, какие запросы делает кабинет. Пока рецепта нет, площадка работает
  * в режиме «вход есть, загрузка вручную».
  *
- * Рецепт со своим входом (ownLogin: true, как Poki — OAuth официальной утилиты) ещё отдаёт
+ * Рецепт со своим входом (ownLogin: true, как Poki и Playgama — OAuth официальной утилиты / MCP) ещё отдаёт
  * signIn(conf, platforms, waiting) и loginState(account): кнопка «Войти» в «Площадках» и
  * проверка входа идут через него, а не через cookies кабинета.
  * job.dryRun — проверить вход, игру и архив, ничего не загружая; job.target (Яндекс) — ab | draft.
@@ -24,7 +24,7 @@ const RECIPES = {
   // yandex: require('./yandex'),
   // crazygames: require('./crazygames'),
   poki: require('./poki'),          // API Poki for Developers (как у @poki/cli), вход OAuth
-  // playgama: require('./playgama'),// официальный MCP: https://developer.playgama.com/api/mcp (Upload game builds)
+  playgama: require('./playgama'),  // официальный MCP кабинета (developer.playgama.com/api/mcp), вход OAuth; только архив в форму
   // mcplay: require('./mcplay'),
 };
 

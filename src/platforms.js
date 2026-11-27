@@ -33,7 +33,7 @@ const DEFAULTS = [
   { id: 'yandex', title: 'Яндекс Игры', url: 'https://games.yandex.ru/console/', partition: 'persist:yandex' },
   { id: 'crazygames', title: 'CrazyGames', url: 'https://developer.crazygames.com/' },
   { id: 'poki', title: 'Poki', url: 'https://app.poki.dev/' }, // developers.poki.com — лендинг, кабинет здесь
-  { id: 'playgama', title: 'Playgama', url: '' },
+  { id: 'playgama', title: 'Playgama', url: 'https://developer.playgama.com/' },
   { id: 'mcplay', title: 'MCPlay', url: '' },
 ];
 
