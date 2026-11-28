@@ -7,7 +7,10 @@ const os = require('os');
 const ROOT = process.env.CGH_HOME || path.join(os.homedir(), '.claude-game-helper');
 const SESS_DIR = path.join(ROOT, 'sessions');
 const CONFIG_FILE = path.join(ROOT, 'config.json');
-const PRUNE_AFTER_MS = 14 * 24 * 3600 * 1000;
+const DAY = 24 * 3600 * 1000;
+const MIN_PRUNE_DAYS = 14;   // раньше файлы не трогаем: импорт всё равно видит транскрипты за 14 дней
+const NEVER_PRUNE_DAYS = 365; // «никогда не убирать» — файлы старше года всё же чистим
+const CLEANUP_CHOICES = [7, 14, 30, 90, 0]; // 0 — не убирать
 
 const PRIORITY = { needs: 5, error: 4, working: 3, done: 2, idle: 1 };
 
@@ -19,6 +22,9 @@ const DEFAULT_CONFIG = {
   seen: {},
   muted: {},
   bounds: null,
+  names: {},       // projectKey → своё название проекта
+  hidden: {},      // sessionId → updatedAt на момент «Убрать из списка» (вернётся, когда ИИ снова что-то сделает)
+  cleanupDays: 30, // проекты без активности дольше стольких дней пропадают из списка; 0 — не убирать
 };
 
 function ensureDirs() {
@@ -51,11 +57,38 @@ function loadSessions() {
   return out;
 }
 
-function pruneOld() {
+/** Ключ проекта, по которому группируются сессии (и хранятся название, «без уведомлений»). */
+function projectKeyOf(s) {
+  return s.projectKey || String(s.projectPath || s.cwd || s.id).toLowerCase();
+}
+
+function cleanupDaysOf(cfg) {
+  const d = Number(cfg && cfg.cleanupDays);
+  return CLEANUP_CHOICES.includes(d) ? d : DEFAULT_CONFIG.cleanupDays;
+}
+
+/** Сессия не показывается: убрана вручную и с тех пор не менялась, или давно без активности. */
+function isHidden(s, cfg, now = Date.now()) {
+  const h = cfg.hidden && cfg.hidden[s.id];
+  if (h && (s.updatedAt || 0) <= h) return true;
+  const days = cleanupDaysOf(cfg);
+  return !!days && now - (s.updatedAt || 0) > days * DAY;
+}
+
+/** Удаляет файлы давно неактивных сессий и забытые ключи в config. Возвращает true, если cfg изменился. */
+function pruneOld(cfg) {
   const now = Date.now();
+  const days = cleanupDaysOf(cfg || {});
+  const after = (days ? Math.max(days, MIN_PRUNE_DAYS) : NEVER_PRUNE_DAYS) * DAY;
+  const alive = new Set();
   for (const s of loadSessions()) {
-    if (now - (s.updatedAt || 0) > PRUNE_AFTER_MS) removeSession(s.id);
+    if (now - (s.updatedAt || 0) > after) removeSession(s.id); else alive.add(s.id);
   }
+  let changed = false;
+  if (cfg && cfg.hidden) {
+    for (const id of Object.keys(cfg.hidden)) if (!alive.has(id)) { delete cfg.hidden[id]; changed = true; }
+  }
+  return changed;
 }
 
 function removeSession(id) {
@@ -73,8 +106,11 @@ function effective(s) {
 
 function buildModel(sessions, cfg) {
   const groups = new Map();
+  const now = Date.now();
+  let hiddenCount = 0;
   for (const s of sessions) {
-    const key = s.projectKey || (s.projectPath || s.cwd || s.id).toLowerCase();
+    if (isHidden(s, cfg, now)) { hiddenCount++; continue; }
+    const key = projectKeyOf(s);
     if (!groups.has(key)) groups.set(key, []);
     const eff = effective(s);
     const unseen = eff.status === 'done' && !s.quiet && (cfg.seen[s.id] || 0) < s.updatedAt;
@@ -109,9 +145,13 @@ function buildModel(sessions, cfg) {
     list.sort((a, b) => (PRIORITY[b.status] - PRIORITY[a.status]) || (b.updatedAt - a.updatedAt));
     const primary = list[0];
     const latest = list.reduce((m, s) => (s.updatedAt > m.updatedAt ? s : m), list[0]);
+    const defaultName = primary.project || path.basename(primary.projectPath || key);
+    const custom = cfg.names && cfg.names[key];
     projects.push({
       key,
-      name: primary.project || path.basename(primary.projectPath || key),
+      name: custom || defaultName,
+      defaultName,
+      renamed: !!custom,
       path: primary.projectPath || primary.cwd,
       status: primary.status,
       text: primary.text,
@@ -142,10 +182,10 @@ function buildModel(sessions, cfg) {
   // сколько проектов с «готово», которое ещё не открывали
   counts.unseen = projects.filter(p => p.unseen && !p.muted).length;
 
-  return { projects, counts, overall, generatedAt: Date.now() };
+  return { projects, counts, overall, hiddenCount, generatedAt: Date.now() };
 }
 
 module.exports = {
   ROOT, SESS_DIR, ensureDirs, loadConfig, saveConfig, loadSessions,
-  buildModel, removeSession, pruneOld,
+  buildModel, removeSession, pruneOld, projectKeyOf, isHidden, CLEANUP_CHOICES,
 };

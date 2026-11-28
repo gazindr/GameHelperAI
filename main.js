@@ -118,6 +118,8 @@ function refresh() {
     s.resumable = resumable(s);
   }
   model = store.buildModel(sessions, cfg);
+  // своё название проекта — и в уведомлениях, и в Telegram
+  for (const s of sessions) { const n = cfg.names && cfg.names[store.projectKeyOf(s)]; if (n) s.project = n; }
   model.monitors = loadMonitors().sort((a, b) => (b.builtin ? 1 : 0) - (a.builtin ? 1 : 0) || String(a.title).localeCompare(b.title));
   const monAttention = model.monitors.some(m => m.state === 'login' || m.state === 'alert');
   if (monAttention && model.overall !== 'needs') model.overall = 'needs';
@@ -131,7 +133,7 @@ function refresh() {
 function publicState() {
   return {
     ...model,
-    settings: { notifications: cfg.notifications, sound: cfg.sound, autostart: cfg.autostart, notifyDone: cfg.notifyDone },
+    settings: { notifications: cfg.notifications, sound: cfg.sound, autostart: cfg.autostart, notifyDone: cfg.notifyDone, cleanupDays: cfg.cleanupDays },
     telegram: telegram ? telegram.publicState() : { configured: false },
     bridge: bridge ? bridge.publicState() : { connected: false },
     update: updater ? updater.publicState() : null,
@@ -493,6 +495,12 @@ function setSetting(key, value) {
   refresh();
 }
 
+function hideSessions(list) {
+  cfg.hidden = cfg.hidden || {};
+  for (const s of list) cfg.hidden[s.id] = s.updatedAt || Date.now();
+  persist(); refresh();
+}
+
 function markSeen(ids) {
   const now = Date.now();
   for (const id of ids) cfg.seen[id] = now;
@@ -626,14 +634,37 @@ ipcMain.handle('action', async (e, a) => {
       if (link) await shell.openExternal(link);
       return { ok: true };
     }
-    case 'remove-session':
-      store.removeSession(a.id); refresh();
+    // «Убрать» не удаляет файлы: сессия просто прячется, пока ИИ снова в ней что-то не сделает
+    // (иначе импорт из транскриптов вернул бы её через минуту)
+    case 'remove-session': {
+      const s = model && model.projects.flatMap(p => p.sessions).find(x => x.id === a.id);
+      if (s) hideSessions([s]);
       break;
+    }
     case 'remove-project': {
       const p = model && model.projects.find(x => x.key === a.key);
-      if (p) p.sessions.forEach(s => store.removeSession(s.id));
-      refresh();
+      if (p) hideSessions(p.sessions);
       break;
+    }
+    case 'remove-seen-done': {
+      const list = model ? model.projects.filter(p => p.status === 'done' && !p.unseen) : [];
+      hideSessions(list.flatMap(p => p.sessions));
+      return { ok: true, count: list.length };
+    }
+    case 'rename-project': {
+      const name = String(a.name || '').replace(/s+/g, ' ').trim().slice(0, 80);
+      cfg.names = cfg.names || {};
+      const p = model && model.projects.find(x => x.key === a.key);
+      if (!name || (p && name === p.defaultName)) delete cfg.names[a.key]; else cfg.names[a.key] = name;
+      persist(); refresh();
+      return { ok: true };
+    }
+    case 'set-cleanup': {
+      const d = Number(a.days);
+      if (!store.CLEANUP_CHOICES.includes(d)) return { ok: false };
+      cfg.cleanupDays = d;
+      persist(); refresh();
+      return { ok: true };
     }
     case 'mark-seen':
       markSeen(a.ids || []);
@@ -783,7 +814,9 @@ app.whenReady().then(async () => {
     }
   }
   try { agents = setup.status(); } catch {}
-  try { store.pruneOld(); } catch {}
+  const prune = () => { try { if (store.pruneOld(cfg)) persist(); } catch (e) { console.error('prune', e.message); } };
+  prune();
+  setInterval(() => { prune(); refresh(); }, 3600 * 1000); // программа живёт в трее неделями — чистим не только при запуске
   monitors = new Monitors(cfg, persist, { connected: () => agents });
   platforms = new Platforms(cfg, persist, () => pushState(), {
     openInChrome,
@@ -890,6 +923,17 @@ async function takeScreenshot(file) {
     await win.webContents.executeJavaScript("document.getElementById('list').scrollTop = 200; list.dispatchEvent(new Event('scroll'))"); // в скрытом окне событие прокрутки само не приходит
     await new Promise(r => setTimeout(r, 600));
     fs.writeFileSync(file.replace(/\.png$/, '-scrolled.png'), (await win.webContents.capturePage()).toPNG());
+  }
+  if (process.argv.includes('--rename')) {
+    // карандаш на первой карточке → ввод названия настоящими нажатиями → Enter
+    const snap = async suffix => { await new Promise(r => setTimeout(r, 600)); fs.writeFileSync(file.replace(/\.png$/, suffix + '.png'), (await win.webContents.capturePage()).toPNG()); };
+    await win.webContents.executeJavaScript("document.querySelector('.card [data-act=rename-start]').click()");
+    await snap('-rename');
+    await win.webContents.insertText('Работа с сервером');
+    win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Enter' });
+    win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Enter' });
+    await snap('-renamed');
+    console.log('[rename]', JSON.stringify(cfg.names));
   }
   if (process.argv.includes('--monitors')) {
     await Promise.all([findCli('claude'), findCli('codex')]); // список ИИ для формы «Спросить ИИ»

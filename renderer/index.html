@@ -39,6 +39,7 @@
 
   <div class="toolbar">
     <div class="toolbar-title" id="list-title">Проекты</div>
+    <button class="link clear-done" id="btn-clear-done" hidden>Убрать просмотренные</button>
     <div class="toolbar-actions">
       <button class="icon-btn" id="btn-mon" title="Мониторы: следить за сайтами, новостями, модерацией">
         <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 12l6-4"/><circle cx="12" cy="12" r="4.5"/></svg>
@@ -70,6 +71,15 @@
       <label class="toggle"><span>Уведомлять, когда готово</span><input type="checkbox" data-setting="notifyDone"><i></i></label>
       <label class="toggle"><span>Звук</span><input type="checkbox" data-setting="sound"><i></i></label>
       <label class="toggle"><span>Запуск вместе с Windows</span><input type="checkbox" data-setting="autostart"><i></i></label>
+      <label class="toggle select-row"><span>Убирать неактивные проекты<small>Вернутся, когда ИИ снова в них поработает</small></span>
+        <select id="set-cleanup">
+          <option value="7">через неделю</option>
+          <option value="14">через 2 недели</option>
+          <option value="30">через месяц</option>
+          <option value="90">через 3 месяца</option>
+          <option value="0">никогда</option>
+        </select>
+      </label>
       <div class="version-row" id="version-row"></div>
     </div>
   </div>

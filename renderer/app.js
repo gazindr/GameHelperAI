@@ -16,6 +16,7 @@ let filter = null;
 const expanded = new Set();
 const selectedSession = {}; // projectKey → sessionId
 const cardHtml = new Map(); // key → последний отрисованный html (чтобы не перезапускать анимации)
+let renaming = null;        // { key, value } — проект, который сейчас переименовывают
 
 const $ = id => document.getElementById(id);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -79,6 +80,11 @@ function render() {
   const n = state.projects.length;
   $('subtitle').textContent = n ? `${n} ${plural(n, 'проект', 'проекта', 'проектов')}` : 'Сессии ИИ';
   $('list-title').textContent = filter ? `${LABEL[filter === 'needs' ? 'needs' : filter]}` : 'Проекты';
+  const seenDone = state.projects.filter(p => p.status === 'done' && !p.unseen).length;
+  $('btn-clear-done').hidden = filter !== 'done' || !seenDone;
+  $('btn-clear-done').title = seenDone ? `Убрать ${seenDone} ${plural(seenDone, 'проект', 'проекта', 'проектов')}, которые уже смотрел. Вернутся, когда ИИ снова в них поработает` : '';
+  const cl = $('set-cleanup');
+  if (cl && document.activeElement !== cl) cl.value = String(state.settings.cleanupDays ?? 30);
 
   document.querySelectorAll('[data-setting]').forEach(inp => { inp.checked = !!state.settings[inp.dataset.setting]; });
 
@@ -104,12 +110,15 @@ function render() {
       el.innerHTML = html;
       cardHtml.set(p.key, html);
       fillComposer(el, p.key);
+      fillRename(el, p.key);
     } else {
       if (el.className.replace(/\s*flash/, '') !== cls) el.className = cls;
       if (cardHtml.get(p.key) !== html) {
         const focus = composerFocus(el);
+        const rf = renameFocus(el);
         el.innerHTML = html; cardHtml.set(p.key, html);
         fillComposer(el, p.key, focus);
+        fillRename(el, p.key, rf);
       }
     }
     if (list.children[i] !== el) list.insertBefore(el, list.children[i] || null);
@@ -287,8 +296,15 @@ function cardInner(p) {
       <div class="light"><span class="ring"></span><span class="dot"></span></div>
       <div class="body">
         <div class="row1">
-          <span class="name">${esc(p.name)}</span>
+          ${renaming && renaming.key === p.key
+            ? `<input class="name-edit" data-rename data-act="noop" maxlength="80" spellcheck="false" placeholder="${esc(p.defaultName)}" title="Enter — сохранить, Esc — отменить. Пусто — вернуть «${esc(p.defaultName)}»">`
+            : `<span class="name"${p.renamed ? ` title="Папка: ${esc(p.defaultName)}"` : ''}>${esc(p.name)}</span>`}
           <span class="time" data-rel="${p.updatedAt}"></span>
+          ${renaming && renaming.key === p.key
+            ? `<button class="card-x on" data-act="rename-save" title="Сохранить (Enter)"><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></button>`
+            : `<button class="card-x on" data-act="rename-start" title="Переименовать"><svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4"/></svg></button>`}
+          ${p.status === 'done' || p.status === 'idle' ? `<button class="card-x" data-act="remove-project" title="Убрать из списка. Проект вернётся, как только ИИ снова в нём поработает">
+            <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>` : ''}
         </div>
         <div class="row2">
           <span class="badge">${LABEL[p.status] || p.status}</span>
@@ -439,12 +455,16 @@ function details(p) {
             : '<path d="M18 8a6 6 0 0 0-9.3-5M6 8c0 7-3 9-3 9h13M13.7 21a2 2 0 0 1-3.4 0M3 3l18 18"/>'}</svg>
           ${p.muted ? 'Включить уведомления' : 'Без уведомлений'}
         </button>
-        <button class="btn ghost" data-act="remove-project">
+        <button class="btn" data-act="rename-start">
+          <svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4"/></svg>
+          Переименовать
+        </button>
+        <button class="btn ghost" data-act="remove-project" title="Проект вернётся, как только ИИ снова в нём поработает">
           <svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/></svg>
           Убрать из списка
         </button>
       </div>
-      <div class="path">${esc(p.path || '')} · сессия ${esc(sel.id.slice(0, 8))}, начата ${esc(abs(sel.startedAt))}</div>`);
+      <div class="path">${p.renamed ? `${esc(p.defaultName)} · ` : ''}${esc(p.path || '')} · сессия ${esc(sel.id.slice(0, 8))}, начата ${esc(abs(sel.startedAt))}</div>`);
   }
   return `<div class="details">${parts.join('')}</div>`;
 }
@@ -504,6 +524,54 @@ function fillComposer(el, key, focus) {
   if (m && d.msg) { m.textContent = d.msg.text; m.className = 'comp-msg ' + (d.msg.ok ? 'ok-line' : 'err'); }
   if (focus) { ta.focus(); try { ta.setSelectionRange(focus.start, focus.end); } catch {} }
 }
+
+// ───────── переименование проекта ─────────
+function renameFocus(el) {
+  const a = document.activeElement;
+  return a && el.contains(a) && a.matches('[data-rename]') ? { start: a.selectionStart, end: a.selectionEnd } : null;
+}
+function fillRename(el, key, focus) {
+  const inp = el.querySelector('[data-rename]');
+  if (!inp || !renaming || renaming.key !== key) return;
+  inp.value = renaming.value;
+  inp.focus();
+  if (focus) { try { inp.setSelectionRange(focus.start, focus.end); } catch {} } else inp.select();
+}
+function startRename(key) {
+  const p = state.projects.find(x => x.key === key);
+  if (!p) return;
+  if (renaming && renaming.key !== key) commitRename();
+  renaming = { key, value: p.name };
+  cardHtml.delete(key); render();
+}
+function commitRename(cancel) {
+  if (!renaming) return;
+  const { key, value } = renaming;
+  renaming = null;
+  const p = state.projects.find(x => x.key === key);
+  if (!cancel && p && value.trim() !== p.name) cgh.action({ type: 'rename-project', key, name: value });
+  cardHtml.delete(key); render();
+}
+$('list').addEventListener('input', e => { if (e.target.matches('[data-rename]') && renaming) renaming.value = e.target.value; });
+$('list').addEventListener('keydown', e => {
+  if (!e.target.matches('[data-rename]')) return;
+  if (e.key === 'Enter') { e.preventDefault(); commitRename(); }
+  else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); commitRename(true); }
+});
+// ушёл фокус — сохраняем (но не когда поле на миг пропало из-за перерисовки карточки)
+$('list').addEventListener('focusout', e => {
+  if (!e.target.matches('[data-rename]')) return;
+  setTimeout(() => {
+    const a = document.activeElement;
+    if (renaming && !(a && a.matches('[data-rename]'))) commitRename();
+  }, 0);
+});
+$('list').addEventListener('dblclick', e => {
+  const name = e.target.closest('.card .name');
+  if (!name) return;
+  e.preventDefault();
+  startRename(name.closest('.card').dataset.key);
+});
 
 async function sendTask(card, key) {
   const p = state.projects.find(x => x.key === key);
@@ -591,7 +659,14 @@ $('list').addEventListener('click', e => {
   } else if (act === 'toggle-mute') {
     cgh.action({ type: 'toggle-mute', key });
   } else if (act === 'remove-project') {
+    e.stopPropagation();
     cgh.action({ type: 'remove-project', key });
+  } else if (act === 'rename-start') {
+    startRename(key);
+  } else if (act === 'rename-save') {
+    commitRename();
+  } else if (act === 'noop') {
+    // клик в поле названия — не сворачивать карточку
   } else if (act === 'toggle') {
     if (expanded.has(key)) expanded.delete(key); else expanded.add(key);
     if (p.unseen) cgh.action({ type: 'mark-seen', ids: p.sessions.filter(s => s.unseen).map(s => s.id) });
@@ -605,6 +680,8 @@ document.querySelectorAll('.stat').forEach(btn => btn.addEventListener('click', 
 }));
 
 $('btn-seen').addEventListener('click', () => cgh.action({ type: 'mark-all-seen' }));
+$('btn-clear-done').addEventListener('click', () => cgh.action({ type: 'remove-seen-done' }));
+$('set-cleanup').addEventListener('change', e => cgh.action({ type: 'set-cleanup', days: +e.target.value }));
 $('btn-settings').addEventListener('click', e => { e.stopPropagation(); $('settings').hidden = !$('settings').hidden; });
 document.addEventListener('click', e => { if (!e.target.closest('#settings')) $('settings').hidden = true; });
 document.querySelectorAll('[data-setting]').forEach(inp => inp.addEventListener('change', () => {
