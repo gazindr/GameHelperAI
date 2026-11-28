@@ -1,6 +1,6 @@
 {
   "name": "gamehelperai",
-  "version": "1.5.3",
+  "version": "1.5.4",
   "description": "Трей-программа: статусы AI-сессий по всем проектам",
   "private": true,
   "main": "main.js",
