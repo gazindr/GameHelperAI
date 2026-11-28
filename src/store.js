@@ -113,7 +113,9 @@ function buildModel(sessions, cfg) {
     const key = projectKeyOf(s);
     if (!groups.has(key)) groups.set(key, []);
     const eff = effective(s);
-    const unseen = eff.status === 'done' && !s.quiet && (cfg.seen[s.id] || 0) < s.updatedAt;
+    // повторяющиеся задачи (плановые проверки, мониторинг по расписанию) «НОВОЕ» не ставят:
+    // каждая проверка — не новый результат; если им что-то нужно от тебя, будет «ждёт тебя»
+    const unseen = eff.status === 'done' && !s.quiet && !s.recurring && (cfg.seen[s.id] || 0) < s.updatedAt;
     groups.get(key).push({
       id: s.id,
       title: s.title || '',
@@ -180,7 +182,9 @@ function buildModel(sessions, cfg) {
   else if (projects.some(p => p.unseen)) overall = 'done';
 
   // сколько проектов с «готово», которое ещё не открывали
-  counts.unseen = projects.filter(p => p.unseen && !p.muted).length;
+  // считаем только карточки в «Готово», иначе на плитке «0 готово» висел бы значок «1»
+  // (проект «в работе», в котором другая сессия закончила и её не открывали)
+  counts.unseen = projects.filter(p => p.status === 'done' && p.unseen && !p.muted).length;
 
   return { projects, counts, overall, hiddenCount, generatedAt: Date.now() };
 }
