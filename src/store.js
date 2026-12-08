@@ -13,6 +13,10 @@ const NEVER_PRUNE_DAYS = 365; // «никогда не убирать» — фа
 const CLEANUP_CHOICES = [7, 14, 30, 90, 0]; // 0 — не убирать
 
 const PRIORITY = { needs: 5, error: 4, working: 3, done: 2, idle: 1 };
+// «живая» сессия — видна на карточке проекта отдельной строкой: не закрыта и недавно что-то делала
+// (Claude Desktop не присылает «сессия закрыта», поэтому без срока живыми остались бы все сессии проекта)
+const LIVE_MS = 3 * 3600 * 1000;
+const LIVE_WAIT_MS = DAY; // ждёт тебя или «готово», которое не открывал, — держим сутки
 
 const DEFAULT_CONFIG = {
   notifications: true,
@@ -41,9 +45,17 @@ function loadConfig() {
 
 function saveConfig(cfg) {
   ensureDirs();
-  const tmp = CONFIG_FILE + '.tmp';
+  // у каждого процесса свой временный файл: два запуска программы не портят запись друг другу
+  const tmp = CONFIG_FILE + '.' + process.pid + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2));
-  fs.renameSync(tmp, CONFIG_FILE);
+  // Windows не даёт заменить файл, пока его на миг держит антивирус или другой процесс, — пробуем ещё
+  for (let i = 0; ; i++) {
+    try { fs.renameSync(tmp, CONFIG_FILE); return; } catch (e) {
+      if (i >= 8 || !['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) { try { fs.unlinkSync(tmp); } catch {} throw e; }
+      const until = Date.now() + 25 * (i + 1);
+      while (Date.now() < until) { /* короткая пауза без async: сохранение синхронное */ }
+    }
+  }
 }
 
 function loadSessions() {
@@ -116,6 +128,9 @@ function buildModel(sessions, cfg) {
     // повторяющиеся задачи (плановые проверки, мониторинг по расписанию) «НОВОЕ» не ставят:
     // каждая проверка — не новый результат; если им что-то нужно от тебя, будет «ждёт тебя»
     const unseen = eff.status === 'done' && !s.quiet && !s.recurring && (cfg.seen[s.id] || 0) < s.updatedAt;
+    const age = now - (s.updatedAt || 0);
+    const live = !s.ended && (age < LIVE_MS ||
+      ((eff.status === 'needs' || eff.status === 'error' || unseen) && age < LIVE_WAIT_MS));
     groups.get(key).push({
       id: s.id,
       title: s.title || '',
@@ -132,10 +147,12 @@ function buildModel(sessions, cfg) {
       agent: s.agent || 'claude',
       activity: s.status === 'working' && s.activity && !s.ended ? s.activity : null,
       updatedAt: s.updatedAt || 0,
+      activeAt: Math.max(s.updatedAt || 0, s.lastActivityAt || 0),
       startedAt: s.startedAt || 0,
       ended: !!s.ended,
       cwd: s.cwd,
       unseen,
+      live,
       history: (s.history || []).slice(-25).reverse(),
       project: s.project,
       projectPath: s.projectPath,
@@ -164,6 +181,7 @@ function buildModel(sessions, cfg) {
       muted: !!(cfg.muted && cfg.muted[key]),
       title: primary.title,
       activeCount: list.filter(s => !s.ended).length,
+      liveCount: list.filter(s => s.live).length,
       sessions: list,
     });
   }

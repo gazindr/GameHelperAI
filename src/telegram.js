@@ -4,6 +4,7 @@
 // Привязка чата — по одноразовому коду: ссылка t.me/<бот>?start=<код>, чужие чаты игнорируются.
 // Обратно бот принимает задачи текстом и голосом (их разбирает src/remote.js) и нажатия кнопок.
 const crypto = require('crypto');
+const secrets = require('./secrets');
 const { net, safeStorage, powerMonitor } = require('electron');
 
 const API = process.env.CGH_TELEGRAM_API || 'https://api.telegram.org';
@@ -33,10 +34,15 @@ class Telegram {
     this.gen = 0;
     this.queue = [];
     this.deferred = new Map(); // ключ события → ev; ждут, пока ты отойдёшь от компьютера
+    // отложенное переживает перезапуск программы (иначе всё накопленное за день пропадало бы)
+    for (const ev of (this.t && Array.isArray(this.t.deferred) ? this.t.deferred : [])) {
+      if (ev && ev.kind && Date.now() - (ev.deferredAt || 0) <= DEFER_MAX_MS) this.deferred.set(ev.kind + ':' + (ev.id || ev.project), ev);
+    }
     this.deferTimer = null;
     this.sending = false;
     this.lastError = null;
     this.handler = null; // { onMessage(msg), onCallback(cb) } — задачи из чата (src/remote.js)
+    this.presence = null; // src/presence.js: за работой ли ты
   }
 
   get t() { return this.cfg.telegram || null; }
@@ -64,6 +70,7 @@ class Telegram {
       error: this.lastError,
       lastSentAt: t.lastSentAt || 0,
       deferred: this.deferred.size,
+      presence: this.presence ? Object.assign(this.presence.publicState(), { away: !this.isActive() }) : null,
       remote: this.remoteState(),
     };
   }
@@ -138,6 +145,15 @@ class Telegram {
     if (!this.token()) return;
     const gen = ++this.gen;
     this.loop(gen);
+    if (this.deferred.size) this.armDeferTimer();
+  }
+
+  /** Записать отложенное в конфиг, чтобы не потерять при перезапуске. */
+  saveDeferred() {
+    if (!this.t) return;
+    if (this.deferred.size) this.t.deferred = [...this.deferred.values()];
+    else delete this.t.deferred;
+    this.save();
   }
 
   async loop(gen) {
@@ -264,12 +280,21 @@ class Telegram {
     return s;
   }
 
+  /**
+   * Сам ключ лежит в secrets/stt-key.bin (зашифрован, пишется только когда меняешь ключ), а не в config.json:
+   * config.json программа перезаписывает целиком по сто раз на дню, и ключ в нём однажды пропадал.
+   * В config.json остаётся запасная копия; ключ, который был только там, переносится в secrets.
+   */
   sttKey() {
+    if (this.sttCache !== undefined) return this.sttCache;
+    const fromSecrets = secrets.read('stt-key');
+    if (fromSecrets && fromSecrets.key) return (this.sttCache = fromSecrets.key);
+    if (!safeStorage.isEncryptionAvailable()) return this.stt().keyPlain || null; // до готовности Electron не кэшируем
     const s = this.stt();
-    try {
-      if (s.keyEnc && safeStorage.isEncryptionAvailable()) return safeStorage.decryptString(Buffer.from(s.keyEnc, 'base64'));
-    } catch { return null; }
-    return s.keyPlain || null;
+    let key = s.keyPlain || null;
+    try { if (s.keyEnc) key = safeStorage.decryptString(Buffer.from(s.keyEnc, 'base64')); } catch { key = null; }
+    if (key) { try { secrets.write('stt-key', { key }); } catch (e) { console.error('stt-key', e.message); } }
+    return (this.sttCache = key);
   }
 
   setSttKey(provider, key) {
@@ -277,9 +302,12 @@ class Telegram {
     delete s.keyEnc; delete s.keyPlain;
     if (provider) s.provider = provider;
     if (key) {
+      secrets.write('stt-key', { key }); // не получилось — ошибка уйдёт в окно, а не «сохранено» молча
       if (safeStorage.isEncryptionAvailable()) s.keyEnc = safeStorage.encryptString(key).toString('base64');
-      else s.keyPlain = key;
+    } else {
+      secrets.remove('stt-key');
     }
+    this.sttCache = key || null;
     this.save(); this.onChange();
   }
 
@@ -353,6 +381,7 @@ class Telegram {
       const key = ev.kind + ':' + (ev.id || ev.project);
       this.deferred.delete(key);
       this.deferred.set(key, Object.assign({ deferredAt: Date.now() }, ev));
+      this.saveDeferred();
       this.armDeferTimer();
       this.onChange();
       return;
@@ -365,7 +394,9 @@ class Telegram {
     this.pump();
   }
 
+  /** Ты за работой: в последние 5 минут трогал Unity, Claude или программу (src/presence.js). */
   isActive() {
+    if (this.presence) return !this.presence.isAway(AWAY_SEC);
     try { return powerMonitor.getSystemIdleState(AWAY_SEC) === 'active'; } catch { return false; }
   }
 
@@ -383,11 +414,12 @@ class Telegram {
       for (const [k, ev] of this.deferred) {
         if (Date.now() - ev.deferredAt > DEFER_MAX_MS || !this.safeRelevant(ev)) { this.deferred.delete(k); changed = true; }
       }
-      if (changed) this.onChange();
+      if (changed) { this.saveDeferred(); this.onChange(); }
       return;
     }
     const list = [...this.deferred.values()];
     this.deferred.clear();
+    this.saveDeferred();
     clearInterval(this.deferTimer); this.deferTimer = null;
     if (this.isLinked()) {
       for (const ev of list) if (Date.now() - ev.deferredAt <= DEFER_MAX_MS && this.safeRelevant(ev)) this.enqueue(ev);

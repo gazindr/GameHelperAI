@@ -9,6 +9,8 @@ const importer = require('./src/importer');
 const { Monitors, loadAll: loadMonitors, findCli } = require('./src/monitors');
 const R = require('./reporter/cgh');
 const { Telegram } = require('./src/telegram');
+const { Presence } = require('./src/presence');
+const { AfterWork } = require('./src/afterwork');
 const { Bridge, PORT: BRIDGE_PORT } = require('./src/bridge');
 const claudeApp = require('./src/claudeapp');
 const { Updater } = require('./src/updater');
@@ -55,6 +57,8 @@ let prevSessions = null; // id → {status,text}
 let prevMonitors = null; // id → последнее состояние (без «checking»)
 let monitors = null;
 let telegram = null;
+let presence = null;
+let afterWork = null;
 let bridge = null;
 let bridgeWasConnected = false;
 let updater = null;
@@ -126,6 +130,7 @@ function refresh() {
   else if (model.monitors.some(m => m.state === 'ok') && (model.overall === 'idle' || model.overall === 'working')) model.overall = 'done';
   detectChanges(sessions);
   detectMonitorChanges(model.monitors);
+  if (afterWork) afterWork.tick(false);
   updateTray();
   if (win && !win.isDestroyed()) win.webContents.send('state', publicState());
 }
@@ -143,6 +148,8 @@ function publicState() {
     aiEngines: monitors ? monitors.engines() : [], // для монитора «Спросить ИИ»: Claude Code / Codex
     runs: runner ? runner.publicState() : [],       // ходы, запущенные программой
     wake: wake ? wake.publicState() : null,         // кодовое слово
+    afterWork: afterWork ? afterWork.publicState() : null, // «выключить компьютер после сессии»
+    worktime: presence ? presence.stats(30) : null,          // сколько ты работал в Unity / агентах по дням
   };
 }
 
@@ -419,6 +426,7 @@ function wakeToast(status, label, text) {
 
 /** Что откроет клик по уведомлению — подсказка при наведении. */
 function toastHint(p) {
+  if (p.monitorId === 'afterwork') return 'Нажми — отменить';
   if (p.sessionId) {
     const s = R.loadSession(p.sessionId);
     let link = null;
@@ -438,6 +446,10 @@ function toastHint(p) {
  * Если открыть негде — показать окно программы.
  */
 async function openFromToast(p) {
+  if (p.monitorId === 'afterwork') { // уведомление «компьютер выключится» — нажатие отменяет
+    if (afterWork && afterWork.publicState() && afterWork.publicState().phase === 'countdown') afterWork.cancel();
+    return showWindow();
+  }
   if (p.sessionId) {
     const s = R.loadSession(p.sessionId);
     let link = null;
@@ -479,7 +491,7 @@ function closeToast(t) {
 
 // ───────────────────────── settings & actions ─────────────────────────
 
-function persist() { try { store.saveConfig(cfg); } catch {} }
+function persist() { try { store.saveConfig(cfg); } catch (e) { console.error('config не сохранён:', e.message); } }
 
 function applyAutostart() {
   const args = app.isPackaged ? ['--hidden'] : [path.resolve(__dirname), '--hidden'];
@@ -545,7 +557,7 @@ ipcMain.handle('action', async (e, a) => {
       if (key && !require('./src/stt').looksLikeKey(a.provider, key)) {
         return { ok: false, error: a.provider === 'groq' ? 'Ключ Groq начинается с gsk_ — скопируй его целиком' : 'Ключ OpenAI начинается с sk- — скопируй его целиком' };
       }
-      telegram.setSttKey(a.provider, key);
+      try { telegram.setSttKey(a.provider, key); } catch (e) { return { ok: false, error: 'Не смог сохранить ключ: ' + e.message }; }
       return { ok: true };
     }
     case 'tg-stt-page': {
@@ -636,6 +648,14 @@ ipcMain.handle('action', async (e, a) => {
     }
     // «Убрать» не удаляет файлы: сессия просто прячется, пока ИИ снова в ней что-то не сделает
     // (иначе импорт из транскриптов вернул бы её через минуту)
+    case 'afterwork-arm':
+      return afterWork ? afterWork.arm(a.id, a.mode) : { ok: false };
+    case 'afterwork-mode':
+      if (afterWork) afterWork.setMode(a.mode);
+      break;
+    case 'afterwork-cancel':
+      if (afterWork) afterWork.cancel();
+      break;
     case 'remove-session': {
       const s = model && model.projects.flatMap(p => p.sessions).find(x => x.id === a.id);
       if (s) hideSessions([s]);
@@ -800,7 +820,7 @@ ipcMain.handle('toast:voice', async (e, a) => {
 // ───────────────────────── lifecycle ─────────────────────────
 
 app.on('second-instance', () => showWindow());
-app.on('before-quit', () => { quitting = true; if (runner) runner.stopAll(); if (wake) wake.stop(); });
+app.on('before-quit', () => { quitting = true; if (runner) runner.stopAll(); if (wake) wake.stop(); if (presence) presence.stop(); });
 app.on('window-all-closed', e => { /* живём в трее */ });
 
 app.whenReady().then(async () => {
@@ -828,11 +848,27 @@ app.whenReady().then(async () => {
   const alive = () => { try { R.writeJsonAtomic(R.ALIVE_FILE, { t: Date.now(), pid: process.pid }); } catch {} };
   if (!SCREENSHOT) { alive(); setInterval(alive, 30000); platforms.start(); }
   telegram = new Telegram(cfg, persist, scheduleRefresh, statusSummary, telegramStillRelevant);
+  presence = new Presence();
+  telegram.presence = presence;
   runner = new Runner({
     findCli,
     getPerm: () => telegram.remoteState().perm,
     onChange: scheduleRefresh,
     onEvent: (type, run) => { if (remote) remote.onRunEvent(type, run).catch(e => console.error('remote', e)); },
+  });
+  const allSessions = () => (model ? model.projects.flatMap(p => p.sessions.map(s => Object.assign({}, s, { project: p.name }))) : []);
+  afterWork = new AfterWork({
+    cfg, save: persist, onChange: pushState,
+    sessions: allSessions,
+    session: id => {
+      const s = allSessions().find(x => x.id === id);
+      if (s) return s;
+      const r = R.loadSession(id);
+      return r ? Object.assign({}, r, { activeAt: Math.max(r.updatedAt || 0, r.lastActivityAt || 0) }) : null;
+    },
+    runs: () => runner.publicState(),
+    toast: (label, text) => notify({ force: true, status: 'needs', label, text, project: APP_NAME, projectKey: null, monitorId: 'afterwork' }),
+    telegram: html => { if (telegram && telegram.isLinked()) telegram.sendNow(html).catch(e => console.error('afterwork tg', e.message)); },
   });
   remote = new Remote({ telegram, runner, projects: () => (model ? model.projects : []), loadSession: R.loadSession, summary: statusSummary });
   wake = new Wake({
@@ -853,6 +889,7 @@ app.whenReady().then(async () => {
   applyAutostart();
   startWatching();
   monitors.start();
+  presence.start();
   telegram.start();
   wake.boot();
   bridge = new Bridge(cfg, persist, {
@@ -960,6 +997,15 @@ async function takeScreenshot(file) {
     await win.webContents.executeJavaScript("if (state.telegram && state.telegram.prefs) { state.telegram.prefs.commands = true; tgHtml = ''; renderTelegram(); }");
     await new Promise(r => setTimeout(r, 700));
     fs.writeFileSync(file.replace(/\.png$/, '-telegram.png'), (await win.webContents.capturePage()).toPNG());
+  }
+  if (process.argv.includes('--stats')) {
+    // лист «Статистика» и подсказка над вчерашним днём
+    await win.webContents.executeJavaScript("document.getElementById('btn-stats').click()");
+    await new Promise(r => setTimeout(r, 700));
+    fs.writeFileSync(file.replace(/\.png$/, '-stats.png'), (await win.webContents.capturePage()).toPNG());
+    await win.webContents.executeJavaScript("(() => { const h = [...document.querySelectorAll('[data-st-day]')].slice(-2)[0]; const r = h.getBoundingClientRect(); h.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: r.x + 2, clientY: r.y + 40 })); })()");
+    await new Promise(r => setTimeout(r, 400));
+    fs.writeFileSync(file.replace(/\.png$/, '-stats-hover.png'), (await win.webContents.capturePage()).toPNG());
   }
   if (process.argv.includes('--voice')) {
     // лист «Голосовые команды» в виде «слушаю» (подставное состояние, в конфиг не пишется)

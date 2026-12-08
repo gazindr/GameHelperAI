@@ -9,6 +9,8 @@ const LABEL = {
   idle: 'Ожидает',
 };
 const AGENT_NAME = { claude: 'Claude', codex: 'Codex', cursor: 'Cursor' };
+const POWER = '<svg class="pwr" viewBox="0 0 24 24"><path d="M12 3v8M6.3 6.3a8 8 0 1 0 11.4 0"/></svg>';
+const awOpen = new Set(); // sessionId → открыт выбор «Выключить / Усыпить»
 const SHORT = { needs: 'Ждёт тебя', working: 'В работе', done: 'Готово', error: 'Ошибка', idle: 'Ожидает' };
 
 let state = null;
@@ -277,8 +279,13 @@ function cardClass(p) {
 function cardInner(p) {
   const open = expanded.has(p.key);
   const sessionsCount = p.sessions.length;
+  // несколько живых сессий в проекте — каждая своей строкой, а не только главная
+  const live = p.sessions.filter(s => s.live);
+  const multi = live.length > 1;
   const meta = [];
-  if (p.activity && p.activity.text) {
+  if (multi) {
+    // название и активность у каждой сессии в строке — в meta не дублируем
+  } else if (p.activity && p.activity.text) {
     meta.push(`<span class="activity"><span class="dots"><b></b><b></b><b></b></span><span>${esc(p.activity.text)}</span></span>`);
   }
   else if (p.title) {
@@ -286,8 +293,14 @@ function cardInner(p) {
   }
   const ag = [...new Set(p.sessions.map(s => s.agent).filter(a => a && a !== 'claude'))];
   for (const a of ag) meta.push(`<span class="agent-pill">${a === 'codex' ? 'Codex' : a === 'cursor' ? 'Cursor' : esc(a)}</span>`);
+  const aw = state.afterWork;
+  if (aw && p.sessions.some(s => s.id === aw.sessionId)) {
+    meta.push(`<span class="aw-pill" title="${aw.mode === 'sleep' ? 'Усыплю' : 'Выключу'} компьютер, когда сессия «${esc(aw.title)}» закончит">${POWER} ${aw.mode === 'sleep' ? 'сон' : 'выключу'} после</span>`);
+  }
   if (p.muted) meta.push('<span class="muted-ico" title="Уведомления выключены"><svg viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-9.3-5M6 8c0 7-3 9-3 9h13M13.7 21a2 2 0 0 1-3.4 0M3 3l18 18"/></svg></span>');
-  if (sessionsCount > 1) {
+  if (multi) {
+    meta.push(`<span class="count" title="Всего сессий в проекте: ${sessionsCount}">${live.length} ${plural(live.length, 'активная', 'активные', 'активных')} из ${sessionsCount}</span>`);
+  } else if (sessionsCount > 1) {
     meta.push(`<span class="count">${sessionsCount} ${plural(sessionsCount, 'сессия', 'сессии', 'сессий')}</span>`);
   }
   return `
@@ -311,11 +324,29 @@ function cardInner(p) {
           ${p.unseen ? '<span class="new-pill">НОВОЕ</span>' : ''}
           <span class="date" data-abs="${p.updatedAt}"></span>
         </div>
-        ${p.text ? `<div class="text">${esc(p.text)}</div>` : ''}
+        ${multi ? liveList(p, live) : p.text ? `<div class="text">${esc(p.text)}</div>` : ''}
         <div class="meta">${meta.join('')}</div>
       </div>
     </div>
     ${open ? details(p) : ''}`;
+}
+
+const LIVE_SHOW = 6;
+/** Строки живых сессий на карточке: огонёк, название, что делает сейчас. Клик — раскрыть на этой сессии. */
+function liveList(p, live) {
+  const open = expanded.has(p.key);
+  const sel = open && (selectedSession[p.key] || (p.sessions[0] && p.sessions[0].id));
+  const rows = live.slice(0, LIVE_SHOW).map(s => {
+    const now = s.activity && s.activity.text ? s.activity.text : s.text;
+    return `
+      <div class="sub c-${s.status}${s.id === sel ? ' sel' : ''}${s.unseen ? ' unseen' : ''}" data-act="pick" data-id="${esc(s.id)}" title="${esc(SHORT[s.status] || s.status)}${now ? ': ' + esc(now) : ''}">
+        <span class="sd${s.status === 'working' ? ' pulse' : ''}"></span>
+        <span class="st">${s.title ? `<b>${esc(s.title)}</b>` : `<b>${esc(SHORT[s.status] || s.status)}</b>`}${now ? ` · ${esc(now)}` : ''}</span>
+        <span class="stime" data-rel="${s.updatedAt}"></span>
+      </div>`;
+  }).join('');
+  const rest = live.length - LIVE_SHOW;
+  return `<div class="subs">${rows}${rest > 0 ? `<div class="sub-more">и ещё ${rest} — в «Подробнее»</div>` : ''}</div>`;
 }
 
 // ───────── короткий markdown для ответа Claude ─────────
@@ -410,6 +441,21 @@ function details(p) {
 
   parts.push(composerHtml(p, sel));
 
+  const aw = state.afterWork;
+  const awHere = aw && aw.sessionId === sel.id;
+  if (awOpen.has(sel.id) && !awHere) {
+    parts.push(`
+      <div class="todo aw-pick">
+        <div class="todo-text"><b>Когда эта сессия закончит</b>
+          <span>и не останется других работающих сессий — подожду 2 минуты, не продолжат ли, и после минуты отсчёта выключу.
+          Пока жду, Windows не уснёт сама.${aw ? ` Заменит «${esc(aw.title || 'другую сессию')}».` : ''}</span></div>
+        <div class="todo-actions">
+          <button class="btn" data-act="aw-arm" data-mode="sleep" data-id="${esc(sel.id)}">Усыпить</button>
+          <button class="btn go" data-act="aw-arm" data-mode="shutdown" data-id="${esc(sel.id)}">${POWER} Выключить</button>
+        </div>
+      </div>`);
+  }
+
   const n = p.sessions.length;
   parts.push(`
     <div class="actions">
@@ -423,6 +469,9 @@ function details(p) {
         <svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
         Папка
       </button>
+      ${awHere
+        ? `<button class="btn aw-on" data-act="aw-cancel" title="Отменить выключение компьютера">${POWER} Не ${aw.mode === 'sleep' ? 'усыплять' : 'выключать'}</button>`
+        : `<button class="btn${awOpen.has(sel.id) ? ' aw-on' : ''}" data-act="aw-open" title="Выключить или усыпить компьютер, когда эта сессия закончит">${POWER} После — выкл.</button>`}
       <button class="btn ghost more" data-act="more">${more ? 'Скрыть' : 'Подробнее'}${n > 1 ? ` · ${n} ${plural(n, 'сессия', 'сессии', 'сессий')}` : ''}</button>
     </div>`);
 
@@ -633,6 +682,24 @@ $('list').addEventListener('click', e => {
   } else if (act === 'select') {
     selectedSession[key] = actEl.dataset.id;
     cardHtml.delete(key); render();
+  } else if (act === 'aw-open') {
+    const id = (p.sessions.find(s => s.id === selectedSession[key]) || p.sessions[0]).id;
+    if (awOpen.has(id)) awOpen.delete(id); else awOpen.add(id);
+    cardHtml.delete(key); render();
+  } else if (act === 'aw-arm') {
+    awOpen.delete(actEl.dataset.id);
+    cgh.action({ type: 'afterwork-arm', id: actEl.dataset.id, mode: actEl.dataset.mode }).then(r => { if (r && r.ok === false) alert(r.error); });
+  } else if (act === 'aw-cancel') {
+    cgh.action({ type: 'afterwork-cancel' });
+  } else if (act === 'pick') {
+    // строка сессии на карточке: раскрыть карточку на ней; второй клик по той же — свернуть
+    const id = actEl.dataset.id;
+    const cur = selectedSession[key] || (p.sessions[0] && p.sessions[0].id);
+    if (expanded.has(key) && cur === id) expanded.delete(key);
+    else { expanded.add(key); selectedSession[key] = id; }
+    const s = p.sessions.find(x => x.id === id);
+    if (s && s.unseen) cgh.action({ type: 'mark-seen', ids: [id] });
+    cardHtml.delete(key); render();
   } else if (act === 'open-claude') {
     cgh.action({ type: 'open-claude', id: actEl.dataset.id }).then(r => { if (r && r.ok === false) alert(r.error); });
   } else if (act === 'upload-done') {
@@ -738,8 +805,10 @@ function renderTelegram() {
       ${tg('done', 'ИИ закончил задачу')}
       ${tg('needs', 'ИИ ждёт моего действия или ответа')}
       ${tg('monitors', 'Мониторы (модерация и другие проверки)')}
-      ${tg('awayOnly', 'Только когда я отошёл от компьютера (5+ мин)')}
-      ${p.awayOnly ? `<div class="hint">Пока ты за компьютером, сообщения копятся и уходят, когда отойдёшь. Неактуальное (уже открыл проект или ответил) не придёт.${t.deferred ? ` <b>Отложено: ${t.deferred}</b>` : ''}</div>` : ''}
+      ${tg('awayOnly', 'Только когда я не работаю (5+ мин)')}
+      ${p.awayOnly ? `<div class="hint">«Работаю» — трогаю мышь или клавиатуру в Unity, Claude (Codex, Cursor) или в этой программе.
+        Сидишь в браузере или ушёл — через 5 минут сообщения пойдут. Пока работаешь, копятся; неактуальное (уже открыл проект или ответил) не придёт.
+        ${presenceLine(t.presence)}${t.deferred ? ` <b>Отложено: ${t.deferred}</b>` : ''}</div>` : ''}
       ${remoteSection(t, p)}
       ${t.error ? `<div class="err">${esc(t.error)}</div>` : ''}
       ${msg}
@@ -750,6 +819,15 @@ function renderTelegram() {
       <div class="hint">В боте работает команда <code>/status</code> — сводка по всем проектам, <code>/help</code> — что ещё умеет бот.</div>`;
   }
   if (html !== tgHtml) { $('tg-body').innerHTML = html; tgHtml = html; }
+}
+
+/** «Сейчас: работаешь в Unity» / «не работаешь 12 мин» — видно, как программа тебя понимает. */
+function presenceLine(pr) {
+  if (!pr) return '';
+  if (!pr.live) return '<br>Активное окно узнать не удалось — считаю по мыши и клавиатуре в любом окне.';
+  if (!pr.away) return `<br>Сейчас: работаешь${pr.lastApp ? ' в ' + esc(pr.lastApp) : ''}.`;
+  const min = Math.max(5, Math.round((Date.now() - pr.lastWorkAt) / 60000));
+  return `<br>Сейчас: не работаешь ${min} мин — сообщения уходят сразу.`;
 }
 
 const STT_TITLE = { groq: 'Groq', openai: 'OpenAI' };
@@ -881,6 +959,58 @@ function updateBanner(u) {
   }
   return '';
 }
+
+// ───────── «выключить компьютер после сессии» ─────────
+let awHtml = '';
+
+function renderAfterWork() {
+  const aw = state && state.afterWork;
+  let html = '';
+  if (aw) {
+    const verb = aw.mode === 'sleep' ? 'Усыплю' : 'Выключу';
+    const who = aw.title ? `«${esc(aw.title)}»` : 'сессии';
+    const others = (aw.blockers || []).map(b => `${b.title ? '«' + esc(b.title) + '»' : 'сессия'}${b.project ? ' · ' + esc(b.project) : ''}`).join(', ') + (aw.more ? ` и ещё ${aw.more}` : '');
+    const sub = {
+      wait: `Сессия ещё работает${aw.project ? ' · ' + esc(aw.project) : ''}. Пока жду, Windows не уснёт сама.`,
+      others: `${who} закончила. Жду другие: ${others}`,
+      settle: `Все закончили. Проверяю <b data-left="${aw.settleUntil}"></b>, не продолжат ли`,
+      countdown: `${aw.mode === 'sleep' ? 'Сон' : 'Выключение'} через <b data-left="${aw.deadline}"></b>`,
+    }[aw.phase] || '';
+    html = `
+      <div class="up-row">
+        <div class="up-icon">${POWER}</div>
+        <div class="up-text"><div class="up-title">${verb} компьютер после ${who}</div><div class="up-sub">${sub}</div></div>
+        <div class="up-actions">
+          ${aw.phase === 'countdown' ? '' : `<button class="btn ghost-plain" data-aw="mode" data-mode="${aw.mode === 'sleep' ? 'shutdown' : 'sleep'}">${aw.mode === 'sleep' ? 'Лучше выключить' : 'Лучше сон'}</button>`}
+          <button class="btn${aw.phase === 'countdown' ? ' up-go' : ''}" data-aw="cancel">Отменить</button>
+        </div>
+      </div>`;
+  }
+  if (html !== awHtml) {
+    awHtml = html;
+    const box = $('afterwork');
+    box.innerHTML = html;
+    box.className = 'update afterwork' + (aw && aw.phase === 'countdown' ? ' u-error' : '');
+    box.hidden = !html;
+    tickLeft();
+  }
+}
+
+/** Оставшееся время у обратных отсчётов: «0:42». */
+function tickLeft() {
+  document.querySelectorAll('[data-left]').forEach(el => {
+    const s = Math.max(0, Math.ceil((+el.dataset.left - Date.now()) / 1000));
+    el.textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+  });
+}
+setInterval(tickLeft, 1000);
+
+document.addEventListener('click', e => {
+  const b = e.target.closest('[data-aw]');
+  if (!b) return;
+  if (b.dataset.aw === 'cancel') cgh.action({ type: 'afterwork-cancel' });
+  if (b.dataset.aw === 'mode') cgh.action({ type: 'afterwork-mode', mode: b.dataset.mode });
+});
 
 function renderUpdate() {
   const u = state && state.update;
@@ -1386,7 +1516,7 @@ $('mon-body').addEventListener('click', async e => {
   }
 });
 
-cgh.onState(s => { state = s; render(); renderTelegram(); renderChromeSheet(); renderUpdate(); renderAgents(); renderPlatforms(); renderMonSheet(); autoOpenAgents(); });
+cgh.onState(s => { state = s; render(); renderTelegram(); renderChromeSheet(); renderUpdate(); renderAfterWork(); renderAgents(); renderPlatforms(); renderMonSheet(); autoOpenAgents(); });
 cgh.onFocusProject(key => {
   filter = null;
   expanded.add(key);

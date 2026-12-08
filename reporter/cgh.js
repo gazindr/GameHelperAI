@@ -93,6 +93,24 @@ function clean(text, max = 160) {
 }
 
 /** Текст ответа для окна программы: markdown оставляем, убираем только мусор и лишнюю длину. */
+/**
+ * Запрос, который прислал не пользователь, а сам агент или программа вокруг него: уведомление о фоновой задаче,
+ * сообщение от другой сессии, отчёт сабагента… → короткое описание для статуса; обычный запрос → null.
+ */
+const AUTO_PROMPTS = [
+  [/^<task-notification\b/, 'Фоновая задача закончилась — продолжает'],
+  [/^<cross-session-message\b/, 'Сообщение от другой сессии'],
+  [/^<side-sessions-event\b/, 'Отчёт от другой сессии'],
+  [/^<ci-monitor-event\b/, 'Событие CI'],
+  [/^\[Subagent hand-back\]/i, 'Отчёт сабагента — продолжает'],
+  [/^<system-reminder\b[\s\S]*<\/system-reminder>\s*$/, 'Служебное сообщение'],
+];
+function autoPrompt(text) {
+  const t = String(text || '').trimStart();
+  for (const [re, label] of AUTO_PROMPTS) if (re.test(t)) return label;
+  return null;
+}
+
 function cleanAnswer(text, max = 6000) {
   let s = String(text || '').replace(/\r/g, '').replace(/<[a-z_-]+[^>]{0,200}>/gi, '').replace(/\n{3,}/g, '\n\n').trim();
   if (s.length > max) s = s.slice(0, max).replace(/\s+\S*$/, '') + '…';
@@ -292,10 +310,17 @@ function handleHook(input) {
       break;
     }
     case 'UserPromptSubmit': {
-      const p = clean(input.prompt, 140) || 'Новая задача';
-      // одинаковый запрос раз за разом — это повторяющаяся задача (cron/loop): без уведомлений «готово»
-      rec.recurring = rec.prompt === p;
-      rec.prompt = p;
+      const auto = autoPrompt(input.prompt);
+      const p = auto || clean(input.prompt, 140) || 'Новая задача';
+      if (!auto) {
+        // одинаковый запрос раз за разом — это повторяющаяся задача (cron/loop): без уведомлений «готово».
+        // Тот же запрос, пока прошлый ход с ним ещё идёт, — повтор того же запроса (двойной вызов хука, очередь), не цикл.
+        const dup = rec.prompt === p && (rec.turnEndedAt || 0) < (rec.turnStartedAt || 0) && now - (rec.turnStartedAt || 0) < 60000;
+        if (!dup) rec.recurring = rec.prompt === p;
+        rec.prompt = p;
+      }
+      // служебное сообщение (фоновая задача закончилась, письмо от другой сессии) — не задача пользователя:
+      // ни «Задачу», ни признак «повторяющаяся» не трогаем
       rec.turnStartedAt = now;
       rec.activity = null;
       rec.action = null;
