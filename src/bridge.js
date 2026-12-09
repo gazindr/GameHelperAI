@@ -117,12 +117,13 @@ class Bridge {
       fs.createReadStream(file).on('error', () => res.destroy()).pipe(res);
       return;
     }
-    if (req.method === 'POST' && (req.url === '/ext/result' || req.url === '/ext/claim')) {
+    if (req.method === 'POST' && (req.url === '/ext/result' || req.url === '/ext/claim' || req.url === '/ext/tab')) {
       let body = '';
       req.on('data', c => { body += c; if (body.length > 4 * 1024 * 1024) req.destroy(); });
       req.on('end', () => {
         try {
           const b = JSON.parse(body);
+          if (req.url === '/ext/tab') { if (this.h.tab) this.h.tab(profile, b); return send(200, { ok: true }); }
           if (req.url === '/ext/claim') {
             const ok = !!(this.h.claim && this.h.claim(b));
             if (ok) this.profiles[b.profile] = { lastSeenAt: Date.now(), version: this.extVersion || '' };

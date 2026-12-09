@@ -813,3 +813,12 @@ svg.pwr { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-wi
 .st-row b { font-weight: 600; }
 .st-row small { grid-column: 1 / -1; color: var(--faint); font-size: 11.5px; }
 .st-row small:empty { display: none; }
+.ws-now { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 9px; background: rgba(255, 255, 255, .025); font-size: 12.5px; color: var(--muted); }
+.ws-now span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.ws-now b { color: var(--text); font-weight: 600; }
+.ws-now.on { box-shadow: inset 3px 0 0 #e24d8b; }
+.ws-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.ws-chip { display: inline-flex; align-items: center; gap: 2px; padding: 3px 4px 3px 9px; border-radius: 7px; font-size: 12px; background: rgba(255, 255, 255, .05); border: 1px solid var(--line); color: #c9ccd6; }
+.ws-chip button { border: 0; background: transparent; color: var(--faint); cursor: pointer; font-size: 14px; line-height: 1; width: 18px; height: 18px; border-radius: 5px; }
+.ws-chip button:hover { background: rgba(255, 255, 255, .08); color: var(--text); }
+.ws-sugg { padding: 0 4px; font-size: 11.5px; }

@@ -282,7 +282,36 @@ async function tick() {
   }
 }
 
+// ───────── активная вкладка → программа (учёт рабочего времени) ─────────
+// Программа считает рабочим временем вкладки с рабочих сайтов (список — в окне «Статистика»).
+// Уходит только сайт и путь активной вкладки окна, где ты сейчас (без параметров, заголовка и содержимого
+// страницы), и только программе на этом компьютере (127.0.0.1). Инкогнито не передаётся.
+let lastTab = '';
+async function reportTab(force) {
+  try {
+    const win = await chrome.windows.getLastFocused({});
+    const focused = !!(win && win.focused);
+    let host = '', path = '';
+    if (focused && !win.incognito) {
+      const [tab] = await chrome.tabs.query({ active: true, windowId: win.id });
+      try {
+        const u = new URL((tab && (tab.url || tab.pendingUrl)) || '');
+        if (u.protocol === 'https:' || u.protocol === 'http:') { host = u.hostname; path = u.pathname.slice(0, 200); }
+      } catch {}
+    }
+    const key = `${focused}|${host}${path}`;
+    if (key === lastTab && !force) return;
+    lastTab = key;
+    await app('/ext/tab', { focused, host, path });
+  } catch (e) {
+    lastTab = ''; // программа не ответила — пришлём ещё раз
+  }
+}
+chrome.tabs.onActivated.addListener(() => reportTab());
+chrome.tabs.onUpdated.addListener((_id, info, tab) => { if (info.url && tab.active) reportTab(); });
+chrome.windows.onFocusChanged.addListener(() => reportTab());
+
 chrome.alarms.create('cgh-tick', { periodInMinutes: 1 });
-chrome.alarms.onAlarm.addListener(a => { if (a.name === 'cgh-tick') tick(); });
+chrome.alarms.onAlarm.addListener(a => { if (a.name === 'cgh-tick') { tick(); reportTab(true); } });
 chrome.runtime.onStartup.addListener(() => { claimOpenTabs(); tick(); });
 chrome.runtime.onInstalled.addListener(() => { claimOpenTabs(); tick(); });

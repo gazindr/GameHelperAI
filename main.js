@@ -9,7 +9,7 @@ const importer = require('./src/importer');
 const { Monitors, loadAll: loadMonitors, findCli } = require('./src/monitors');
 const R = require('./reporter/cgh');
 const { Telegram } = require('./src/telegram');
-const { Presence } = require('./src/presence');
+const { Presence, DEFAULT_SITES, normSite } = require('./src/presence');
 const { AfterWork } = require('./src/afterwork');
 const { Bridge, PORT: BRIDGE_PORT } = require('./src/bridge');
 const claudeApp = require('./src/claudeapp');
@@ -149,7 +149,7 @@ function publicState() {
     runs: runner ? runner.publicState() : [],       // ходы, запущенные программой
     wake: wake ? wake.publicState() : null,         // кодовое слово
     afterWork: afterWork ? afterWork.publicState() : null, // «выключить компьютер после сессии»
-    worktime: presence ? presence.stats(30) : null,          // сколько ты работал в Unity / агентах по дням
+    worktime: presence ? { days: presence.stats(30), browser: presence.browserState() } : null, // сколько ты работал по дням
   };
 }
 
@@ -648,6 +648,18 @@ ipcMain.handle('action', async (e, a) => {
     }
     // «Убрать» не удаляет файлы: сессия просто прячется, пока ИИ снова в ней что-то не сделает
     // (иначе импорт из транскриптов вернул бы её через минуту)
+    case 'worksite-add': {
+      const site = normSite(a.site);
+      if (!site) return { ok: false, error: 'Это не похоже на адрес сайта. Пример: github.com или yandex.ru/games/console' };
+      const list = (cfg.workSites || DEFAULT_SITES).slice();
+      if (!list.includes(site)) { if (list.length >= 80) return { ok: false, error: 'Слишком много сайтов' }; list.push(site); }
+      cfg.workSites = list; persist(); pushState();
+      return { ok: true };
+    }
+    case 'worksite-remove':
+      cfg.workSites = (cfg.workSites || DEFAULT_SITES).filter(x => x !== a.site);
+      persist(); pushState();
+      return { ok: true };
     case 'afterwork-arm':
       return afterWork ? afterWork.arm(a.id, a.mode) : { ok: false };
     case 'afterwork-mode':
@@ -848,7 +860,7 @@ app.whenReady().then(async () => {
   const alive = () => { try { R.writeJsonAtomic(R.ALIVE_FILE, { t: Date.now(), pid: process.pid }); } catch {} };
   if (!SCREENSHOT) { alive(); setInterval(alive, 30000); platforms.start(); }
   telegram = new Telegram(cfg, persist, scheduleRefresh, statusSummary, telegramStillRelevant);
-  presence = new Presence();
+  presence = new Presence({ sites: () => cfg.workSites || DEFAULT_SITES });
   telegram.presence = presence;
   runner = new Runner({
     findCli,
@@ -895,6 +907,7 @@ app.whenReady().then(async () => {
   bridge = new Bridge(cfg, persist, {
     tasks: profile => [...monitors.chromeTasks(), ...platforms.chromeTasks(profile)],
     result: body => { if (!platforms.applyChromeResult(body)) monitors.applyChromeResult(body); scheduleRefresh(); },
+    tab: (profile, body) => { if (presence) presence.setTab(profile, body); },
     claim: body => platforms.acceptClaim(body),
     file: token => platforms.chromeFile(token),
     seen: () => { if (!bridgeWasConnected) { bridgeWasConnected = true; scheduleRefresh(); } },
@@ -999,13 +1012,18 @@ async function takeScreenshot(file) {
     fs.writeFileSync(file.replace(/\.png$/, '-telegram.png'), (await win.webContents.capturePage()).toPNG());
   }
   if (process.argv.includes('--stats')) {
-    // лист «Статистика» и подсказка над вчерашним днём
+    // лист «Статистика» и подсказка над вчерашним днём; в Chrome «открыт» нерабочий сайт
+    presence.setTab('', { focused: true, host: 'www.youtube.com', path: '/watch' });
+    pushState();
     await win.webContents.executeJavaScript("document.getElementById('btn-stats').click()");
     await new Promise(r => setTimeout(r, 700));
     fs.writeFileSync(file.replace(/\.png$/, '-stats.png'), (await win.webContents.capturePage()).toPNG());
     await win.webContents.executeJavaScript("(() => { const h = [...document.querySelectorAll('[data-st-day]')].slice(-2)[0]; const r = h.getBoundingClientRect(); h.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: r.x + 2, clientY: r.y + 40 })); })()");
     await new Promise(r => setTimeout(r, 400));
     fs.writeFileSync(file.replace(/\.png$/, '-stats-hover.png'), (await win.webContents.capturePage()).toPNG());
+    await win.webContents.executeJavaScript("document.querySelector('#stats-sheet .sheet').scrollTop = 99999");
+    await new Promise(r => setTimeout(r, 400));
+    fs.writeFileSync(file.replace(/\.png$/, '-stats-sites.png'), (await win.webContents.capturePage()).toPNG());
   }
   if (process.argv.includes('--voice')) {
     // лист «Голосовые команды» в виде «слушаю» (подставное состояние, в конфиг не пишется)
