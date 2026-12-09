@@ -30,7 +30,7 @@ const dayKey = (t = Date.now()) => { const d = new Date(t); return `${d.getFullY
 const WORK = [
   { re: /^unity( hub)?$/, name: 'Unity' },
   { re: /^claude$/, name: 'Claude' },
-  { re: /^codex$/, name: 'Codex' },
+  { re: /^(codex|chatgpt)$/, name: 'Codex' }, // приложение Codex для Windows — это окно ChatGPT.exe
   { re: /^cursor$/, name: 'Cursor' },
 ];
 

@@ -6,7 +6,7 @@
 const ST_GROUPS = [
   { id: 'unity', label: 'Unity', color: '#338ced', apps: ['Unity'] },
   { id: 'claude', label: 'Claude', color: '#e76624', apps: ['Claude'] },
-  { id: 'agents', label: 'Codex и Cursor', color: '#00a888', apps: ['Codex', 'Cursor'] },
+  { id: 'agents', label: 'ChatGPT (Codex) и Cursor', color: '#00a888', apps: ['Codex', 'Cursor'] },
   { id: 'app', label: 'Программа', color: '#d28e05', apps: ['GameHelperAI'] },
   { id: 'web', label: 'Рабочие сайты', color: '#e24d8b', apps: ['Браузер'] },
 ];
@@ -135,7 +135,7 @@ function renderStats() {
     <div class="group-label" style="margin-top:14px">Последние 7 дней</div>
     <div class="st-list">${list}</div>
     ${stSites(days)}
-    <div class="hint">Время идёт, пока на экране Unity, Claude, Codex, Cursor, эта программа или рабочий сайт в Chrome
+    <div class="hint">Время идёт, пока на экране Unity, Claude, ChatGPT (Codex), Cursor, эта программа или рабочий сайт в Chrome
       и ты трогал мышь или клавиатуру в последние 2 минуты. Остальные сайты, игры и мессенджеры не считаются.</div>`;
   const typing = document.activeElement && document.activeElement.id === 'ws-input';
   if (html !== stHtml && !stHover && !typing) { $('stats-body').innerHTML = html; stHtml = html; }
