@@ -93,13 +93,13 @@ class Runner {
    * @param resumeId  продолжить эту сессию (иначе новая)
    * @param origin    { kind: 'telegram', chatId, msgId } | { kind: 'app' }
    */
-  async start({ agent, cwd, prompt, resumeId, origin, voice }) {
+  async start({ agent, cwd, prompt, resumeId, origin, voice, force }) {
     agent = agent === 'codex' ? 'codex' : 'claude';
     prompt = String(prompt || '').trim();
     if (!prompt) throw new Error('Пустая задача');
     if (!cwd || !fs.existsSync(cwd)) throw new Error('Папка проекта не найдена: ' + (cwd || '—'));
     if (resumeId && this.busy(resumeId)) throw new Error('В этой сессии уже идёт работа — дождись ответа или останови её');
-    if (resumeId) {
+    if (resumeId && !force) {
       const s = R.loadSession(resumeId);
       if (s && s.status === 'working' && !s.ended && Date.now() - (s.updatedAt || 0) < 15 * 60000) {
         throw new Error('Эта сессия сейчас работает (в приложении или терминале) — дождись, пока она закончит');

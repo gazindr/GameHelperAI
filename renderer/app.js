@@ -465,6 +465,9 @@ function details(p) {
       ${!sel.openable && sel.resumable ? `<button class="btn" data-act="open-terminal" data-id="${esc(sel.id)}" title="Продолжить эту сессию в терминале">
         <svg viewBox="0 0 24 24"><path d="M4 5h16v14H4zM7 9l3 3-3 3M12 15h5"/></svg>
         Терминал</button>` : ''}
+      ${sel.resumable || sel.openable ? `<button class="btn" data-act="continue" data-id="${esc(sel.id)}" title="Отправить в эту сессию «Продолжай»${sel.resumable ? '' : ' (откроет сессию, текст будет в буфере: Ctrl+V, Enter)'}">
+        <svg viewBox="0 0 24 24"><path d="M7 5l11 7-11 7z"/></svg>
+        Продолжить</button>` : ''}
       <button class="btn" data-act="open-folder">
         <svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
         Папка
@@ -641,6 +644,28 @@ async function sendTask(card, key) {
   cardHtml.delete(key); render();
 }
 
+/** «Продолжить»: «Продолжай» в сессию; если она будто бы ещё работает — после подтверждения всё равно. */
+async function continueSession(card, key, btn) {
+  const p = state.projects.find(x => x.key === key);
+  const s = p && p.sessions.find(x => x.id === btn.dataset.id);
+  if (!s) return;
+  const busy = s.status === 'working' && !s.ended;
+  if (busy && !confirm('Программа считает, что сессия ещё работает. Всё равно отправить ей «Продолжай»?')) return;
+  btn.disabled = true;
+  const r = await cgh.action({ type: 'continue', id: s.id, force: busy });
+  // без поля ввода сообщению негде появиться
+  if (!card.querySelector('.comp-msg')) {
+    if (!(r && r.ok)) alert((r && r.error) || 'Не получилось');
+    else if (r.clip) alert('«Продолжай» в буфере — вставь в открывшуюся сессию (Ctrl+V, Enter).');
+  }
+  drafts[key] = Object.assign({}, drafts[key], {
+    msg: r && r.ok
+      ? { ok: true, text: r.clip ? '«Продолжай» в буфере — вставь в открывшуюся сессию (Ctrl+V, Enter).' : 'Отправил «Продолжай». Ответ появится здесь и придёт уведомлением.' }
+      : { ok: false, text: (r && r.error) || 'Не получилось' },
+  });
+  cardHtml.delete(key); render();
+}
+
 $('list').addEventListener('input', e => {
   const card = e.target.closest('.card');
   if (!card) return;
@@ -708,6 +733,8 @@ $('list').addEventListener('click', e => {
     cgh.action({ type: 'user-done', id: actEl.dataset.id, tell: !!actEl.dataset.tell }).then(r => { if (r && r.error) alert(r.error); });
   } else if (act === 'task-send') {
     sendTask(card, key);
+  } else if (act === 'continue') {
+    continueSession(card, key, actEl);
   } else if (act === 'run-stop') {
     cgh.action({ type: 'run-stop', id: actEl.dataset.id });
   } else if (act === 'open-terminal') {

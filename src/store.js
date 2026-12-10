@@ -161,6 +161,17 @@ function buildModel(sessions, cfg) {
 
   const projects = [];
   for (const [key, list] of groups) {
+    // закрытая сессия, которая так и осталась «ждёт тебя» / «ошибка», а после неё в проекте уже
+    // работали в другой сессии, — устаревший статус: карточку проекта он больше не красит
+    for (const s of list) {
+      if (!s.ended || (s.status !== 'needs' && s.status !== 'error')) continue;
+      if (!list.some(o => o !== s && o.activeAt > s.updatedAt)) continue;
+      s.text = 'Сессия закрыта' + (s.text ? ` · ${s.status === 'error' ? 'была ошибка' : 'ждала'}: ${s.text}` : '');
+      s.status = 'idle';
+      s.action = null;
+      s.live = false;
+      s.superseded = true;
+    }
     list.sort((a, b) => (PRIORITY[b.status] - PRIORITY[a.status]) || (b.updatedAt - a.updatedAt));
     const primary = list[0];
     const latest = list.reduce((m, s) => (s.updatedAt > m.updatedAt ? s : m), list[0]);

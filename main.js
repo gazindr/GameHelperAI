@@ -17,6 +17,7 @@ const { Updater } = require('./src/updater');
 const setup = require('./src/setup');
 const { Platforms } = require('./src/platforms');
 const { Runner, resumable } = require('./src/runner');
+const CONTINUE_TEXT = 'Продолжай';
 const { Remote } = require('./src/remote');
 const { Wake } = require('./src/wake');
 
@@ -581,6 +582,24 @@ ipcMain.handle('action', async (e, a) => {
         await runner.start({ agent, cwd, prompt: a.text, resumeId, origin: { kind: 'app' } });
         return { ok: true };
       } catch (e) { return { ok: false, error: e.message }; }
+    }
+    case 'continue': {
+      // «Продолжить»: отправить в сессию «Продолжай» (force — даже если программа считает, что она ещё работает)
+      const s = R.loadSession(a.id);
+      if (!s) return { ok: false, error: 'Сессия не найдена' };
+      if (runner && resumable(s)) {
+        try {
+          await runner.start({ agent: s.agent || 'claude', cwd: s.cwd || s.projectPath, prompt: CONTINUE_TEXT, resumeId: s.id, origin: { kind: 'app' }, force: !!a.force });
+          markSeen([s.id]);
+          return { ok: true };
+        } catch (e) { return { ok: false, error: e.message }; }
+      }
+      const link = openLink(s, true);
+      if (!link) return { ok: false, error: 'Эту сессию нельзя продолжить из программы' };
+      clipboard.writeText(CONTINUE_TEXT);
+      markSeen([s.id]);
+      await shell.openExternal(link);
+      return { ok: true, clip: true };
     }
     case 'wake-enable':
       return wake ? wake.setEnabled(a.value) : { ok: false };
