@@ -795,7 +795,8 @@ function renderTelegram() {
   if ($('tg-sheet').hidden) return;
 
   let html;
-  const msg = tgMsg ? `<div class="${tgMsg.ok ? 'ok-line' : 'err'}">${esc(tgMsg.text)}</div>` : '';
+  // ошибка теста, которая и так висит в окне строкой t.error, — второй раз не показываем
+  const msg = tgMsg && !(!tgMsg.ok && tgMsg.text === t.error) ? `<div class="${tgMsg.ok ? 'ok-line' : 'err'}">${esc(tgMsg.text)}</div>` : '';
   if (!t.configured) {
     html = `
       <div class="steps">
@@ -838,6 +839,8 @@ function renderTelegram() {
         ${presenceLine(t.presence)}${t.deferred ? ` <b>Отложено: ${t.deferred}</b>` : ''}</div>` : ''}
       ${remoteSection(t, p)}
       ${t.error ? `<div class="err">${esc(t.error)}</div>` : ''}
+      ${t.tokenBroken ? `<div class="hint">Токен — у @BotFather: <code>/mybots</code> → @${esc(t.username)} → API Token.</div>
+        <div class="field"><input id="tg-token" type="password" placeholder="Токен бота" spellcheck="false" autocomplete="off"><button class="btn primary" data-tg="save">Сохранить</button></div>` : ''}
       ${msg}
       <div class="actions">
         <button class="btn" data-tg="test">${PLANE} Отправить тестовое</button>
@@ -904,9 +907,10 @@ $('tg-body').addEventListener('click', async e => {
     const token = $('tg-token').value;
     b.disabled = true; b.textContent = 'Проверяю…';
     const r = await cgh.action({ type: 'tg-set-token', token });
-    tgMsg = r && r.ok ? null : { ok: false, text: (r && r.error) || 'Не получилось' };
+    tgMsg = r && r.ok ? (r.kept ? { ok: true, text: 'Токен обновлён — отправил сообщение в Telegram' } : null)
+      : { ok: false, text: (r && r.error) || 'Не получилось' };
     tgHtml = ''; renderTelegram();
-    if (r && r.ok) cgh.action({ type: 'tg-open-link' });
+    if (r && r.ok && !r.kept) cgh.action({ type: 'tg-open-link' }); // тот же бот и чат — привязывать заново не нужно
     return;
   }
   if (act === 'test') {

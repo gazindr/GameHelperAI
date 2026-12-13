@@ -50,8 +50,10 @@ class Telegram {
 
   /**
    * Токен бота. Расшифрованный держим в памяти (ключ кэша — сама шифровка, так что новый токен его сбрасывает).
-   * Не получилось — причина в this.tokenError, и при следующем вызове пробуем снова: сразу после входа
-   * в Windows шифрование бывает не готово, и раньше это молча выключало бота до перезапуска программы.
+   * Не получилось — причина в this.tokenError, при следующем вызове пробуем снова.
+   * Главный случай «не расшифровывается»: токен сохранила копия программы, запущенная из Claude Desktop.
+   * Windows подсовывает такой копии свою папку AppData, а с ней и свой ключ шифрования Electron (Local State),
+   * и обычная программа этот токен прочитать не может никогда — нужно вставить его заново (setToken).
    */
   token() {
     const t = this.t;
@@ -74,9 +76,8 @@ class Telegram {
   /** Токен есть, но прочитать его не выходит → текст для окна; всё в порядке → null. */
   tokenProblem() {
     if (!this.t || !this.t.tokenEnc || this.token()) return null;
-    // сам текст ошибки Electron (по-английски) уходит в лог из main.js, в окно — по-человечески
-    return 'Не могу расшифровать токен бота, поэтому сообщения не уходят. ' +
-      'Обычно помогает перезапуск программы — пробую сам; если не пройдёт, закрой программу через трей и запусти снова.';
+    return 'Не могу расшифровать токен бота, поэтому сообщения не уходят: его сохранила другая копия программы ' +
+      'со своим ключом шифрования. Вставь токен ещё раз — привязка к чату останется.';
   }
 
   publicState() {
@@ -89,6 +90,7 @@ class Telegram {
       chatName: t.chatName || '',
       pairLink: t.username && t.pairCode ? `https://t.me/${t.username}?start=${t.pairCode}` : null,
       prefs: this.prefs,
+      tokenBroken: !!this.tokenProblem(),
       error: this.tokenProblem() || this.lastError,
       lastSentAt: t.lastSentAt || 0,
       deferred: this.deferred.size,
@@ -133,7 +135,14 @@ class Telegram {
       return { ok: false, error: e.code === 401 ? 'Telegram не принял токен — проверь, что скопировал его целиком' : 'Не удалось связаться с Telegram: ' + e.message };
     }
     const t = { username: me.username, botName: me.first_name, chatId: null, chatName: '', pairCode: crypto.randomInt(100000, 999999).toString(), prefs: this.prefs };
-    if (this.t && this.t.remote) t.remote = this.t.remote;
+    const old = this.t;
+    if (old && old.remote) t.remote = old.remote;
+    // тот же бот, уже привязанный к чату (токен заново — например, старый не расшифровался): чат не теряем
+    const kept = !!(old && old.chatId && old.username === me.username);
+    if (kept) {
+      Object.assign(t, { chatId: old.chatId, chatName: old.chatName || '', pairCode: null });
+      for (const k of ['msgMap', 'deferred', 'lastSentAt']) if (old[k]) t[k] = old[k];
+    }
     if (safeStorage.isEncryptionAvailable()) t.tokenEnc = safeStorage.encryptString(token).toString('base64');
     else t.tokenPlain = token;
     this.cfg.telegram = t;
@@ -141,7 +150,8 @@ class Telegram {
     this.save();
     this.start();
     this.onChange();
-    return { ok: true };
+    if (kept) this.sendNow('✅ <b>Токен обновлён</b> — снова на связи.').then(() => this.onChange(), e => { this.lastError = 'Не удалось отправить: ' + e.message; this.onChange(); });
+    return { ok: true, kept };
   }
 
   setPref(key, value) {
