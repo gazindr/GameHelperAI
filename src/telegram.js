@@ -48,13 +48,35 @@ class Telegram {
   get t() { return this.cfg.telegram || null; }
   get prefs() { return Object.assign({}, DEFAULT_PREFS, (this.t && this.t.prefs) || {}); }
 
+  /**
+   * Токен бота. Расшифрованный держим в памяти (ключ кэша — сама шифровка, так что новый токен его сбрасывает).
+   * Не получилось — причина в this.tokenError, и при следующем вызове пробуем снова: сразу после входа
+   * в Windows шифрование бывает не готово, и раньше это молча выключало бота до перезапуска программы.
+   */
   token() {
     const t = this.t;
     if (!t) return null;
-    try {
-      if (t.tokenEnc && safeStorage.isEncryptionAvailable()) return safeStorage.decryptString(Buffer.from(t.tokenEnc, 'base64'));
-    } catch { return null; }
+    if (t.tokenEnc) {
+      if (this.tokenCache && this.tokenCache.enc === t.tokenEnc) return this.tokenCache.token;
+      try {
+        if (!safeStorage.isEncryptionAvailable()) throw new Error('шифрование Windows недоступно');
+        const token = safeStorage.decryptString(Buffer.from(t.tokenEnc, 'base64'));
+        this.tokenCache = { enc: t.tokenEnc, token };
+        this.tokenError = null;
+        return token;
+      } catch (e) {
+        this.tokenError = (e && e.message) || String(e);
+      }
+    }
     return t.tokenPlain || null;
+  }
+
+  /** Токен есть, но прочитать его не выходит → текст для окна; всё в порядке → null. */
+  tokenProblem() {
+    if (!this.t || !this.t.tokenEnc || this.token()) return null;
+    // сам текст ошибки Electron (по-английски) уходит в лог из main.js, в окно — по-человечески
+    return 'Не могу расшифровать токен бота, поэтому сообщения не уходят. ' +
+      'Обычно помогает перезапуск программы — пробую сам; если не пройдёт, закрой программу через трей и запусти снова.';
   }
 
   publicState() {
@@ -67,7 +89,7 @@ class Telegram {
       chatName: t.chatName || '',
       pairLink: t.username && t.pairCode ? `https://t.me/${t.username}?start=${t.pairCode}` : null,
       prefs: this.prefs,
-      error: this.lastError,
+      error: this.tokenProblem() || this.lastError,
       lastSentAt: t.lastSentAt || 0,
       deferred: this.deferred.size,
       presence: this.presence ? Object.assign(this.presence.publicState(), { away: !this.isActive() }) : null,
@@ -132,6 +154,7 @@ class Telegram {
 
   disconnect() {
     this.gen++;
+    clearTimeout(this.retryTimer); this.retryTimer = null;
     delete this.cfg.telegram;
     this.queue = [];
     this.deferred.clear();
@@ -142,7 +165,12 @@ class Telegram {
   // ───────── приём сообщений (long polling) ─────────
 
   start() {
-    if (!this.token()) return;
+    clearTimeout(this.retryTimer); this.retryTimer = null;
+    if (!this.token()) {
+      // токен сохранён, но не расшифровался — пробуем ещё, пока не выйдет (окно тем временем показывает ошибку)
+      if (this.t && this.t.tokenEnc) this.retryTimer = setTimeout(() => { this.start(); this.onChange(); }, 30000);
+      return;
+    }
     const gen = ++this.gen;
     this.loop(gen);
     if (this.deferred.size) this.armDeferTimer();
@@ -294,7 +322,9 @@ class Telegram {
     let key = s.keyPlain || null;
     try { if (s.keyEnc) key = safeStorage.decryptString(Buffer.from(s.keyEnc, 'base64')); } catch { key = null; }
     if (key) { try { secrets.write('stt-key', { key }); } catch (e) { console.error('stt-key', e.message); } }
-    return (this.sttCache = key);
+    // не расшифровался — не запоминаем «ключа нет», иначе голос не заработал бы до перезапуска
+    if (key || !s.keyEnc) this.sttCache = key;
+    return key;
   }
 
   setSttKey(provider, key) {
@@ -478,7 +508,8 @@ class Telegram {
   }
 
   async test() {
-    if (!this.isLinked()) return { ok: false, error: 'Бот ещё не привязан к чату' };
+    if (!this.t || !this.t.chatId) return { ok: false, error: 'Бот ещё не привязан к чату' };
+    if (!this.token()) return { ok: false, error: this.tokenProblem() || 'Токен бота не найден — подключи бота заново' };
     try {
       await this.sendNow('🔔 <b>Проверка связи</b>\nЕсли видишь это сообщение, всё работает.');
       this.onChange();

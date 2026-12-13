@@ -854,6 +854,25 @@ app.on('second-instance', () => showWindow());
 app.on('before-quit', () => { quitting = true; if (runner) runner.stopAll(); if (wake) wake.stop(); if (presence) presence.stop(); });
 app.on('window-all-closed', e => { /* живём в трее */ });
 
+/**
+ * Сразу после входа в Windows шифрование (DPAPI) бывает ещё не готово, и тогда процесс Electron порой так и не
+ * может расшифровать сохранённое: токен бота, входы площадок. Снаружи это выглядело как «бот подключён», а
+ * сообщения не уходили неделями. Если токен бота не читается и через минуту — перезапускаемся (не больше 2 раз подряд).
+ */
+const CRYPTO_RETRY = '--crypto-retry=';
+function watchCrypto() {
+  const tries = Number((process.argv.find(a => a.startsWith(CRYPTO_RETRY)) || '').slice(CRYPTO_RETRY.length)) || 0;
+  if (!telegram.tokenProblem()) return;
+  console.error('telegram: токен не расшифровывается:', telegram.tokenError);
+  setTimeout(() => {
+    if (!telegram.tokenProblem()) { scheduleRefresh(); return; } // само прошло
+    if (tries >= 2) return; // не помогло — ошибка видна в окне бота
+    app.relaunch({ args: process.argv.slice(1).filter(a => !a.startsWith(CRYPTO_RETRY)).concat(CRYPTO_RETRY + (tries + 1)) });
+    quitting = true;
+    app.exit(0);
+  }, 60000);
+}
+
 app.whenReady().then(async () => {
   ensureAppIcon();
   if (!SCREENSHOT) {
@@ -922,6 +941,7 @@ app.whenReady().then(async () => {
   monitors.start();
   presence.start();
   telegram.start();
+  watchCrypto();
   wake.boot();
   bridge = new Bridge(cfg, persist, {
     tasks: profile => [...monitors.chromeTasks(), ...platforms.chromeTasks(profile)],
@@ -942,7 +962,7 @@ app.whenReady().then(async () => {
     }),
     relaunch: () => {
       // после обновления окно показываем, даже если программа стартовала скрытой
-      app.relaunch({ args: process.argv.slice(1).filter(a => a !== '--hidden') });
+      app.relaunch({ args: process.argv.slice(1).filter(a => a !== '--hidden' && !a.startsWith(CRYPTO_RETRY)) });
       quitting = true;
       app.exit(0);
     },
