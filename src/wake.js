@@ -8,7 +8,7 @@
 // звук одной фразы с командой распознаётся точно через Whisper (тот же ключ, что для голосовых в Telegram).
 //
 // Файлы (≈50 МБ) скачиваются один раз при включении в ~/.claude-game-helper/voice и проверяются по SHA-256.
-const { BrowserWindow, ipcMain, net } = require('electron');
+const { app, BrowserWindow, ipcMain, net } = require('electron');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
@@ -32,6 +32,12 @@ const MODEL_TGZ = path.join(DIR, 'model.tar.gz');
 const DEFAULT_WORD = 'ГеймХелпер';
 const AWAIT_MS = 8000;   // после одного кодового слова ждём команду столько
 const TRAIN_N = 3;
+// Vosk (WebAssembly) копит память, пока слушает, и не отдаёт её: за часы слушатель дорастает до гигабайтов.
+// Освобождает её только новое окно. После загрузки модели слушатель занимает ≈400–500 МБ.
+const MEM_LIMIT_MB = 900;    // выше — пересоздаём окно, когда никто не говорит
+const MEM_HARD_MB = 1500;    // выше — пересоздаём, даже если вокруг всё время звучит речь (видео, игра)
+const MEM_CHECK_MS = 60 * 1000;
+const QUIET_MS = 5000;       // «никто не говорит» — столько не было распознанных слов
 
 const sha256 = file => new Promise((res, rej) => {
   const h = crypto.createHash('sha256');
@@ -61,6 +67,8 @@ class Wake {
     this.busy = false;
     this.last = null;        // { at, text, ok, msg } — последняя команда
     this.downloading = null;
+    this.heardAt = 0;        // когда слушатель последний раз распознал слова
+    this.memTimer = null;
     this.ipc();
   }
 
@@ -127,23 +135,46 @@ class Wake {
   start() {
     if (this.win && !this.win.isDestroyed()) return;
     this.state = 'loading'; this.error = '';
-    this.win = new BrowserWindow({
+    const win = this.win = new BrowserWindow({
       show: false, width: 300, height: 200, skipTaskbar: true,
       webPreferences: {
         preload: path.join(__dirname, '..', 'renderer', 'listener-preload.js'),
         contextIsolation: true, sandbox: true, backgroundThrottling: false,
       },
     });
-    this.win.loadFile(path.join(__dirname, '..', 'renderer', 'listener.html'));
-    this.win.on('closed', () => { this.win = null; if (this.state !== 'off') { this.state = 'off'; this.onChange(); } });
+    win.loadFile(path.join(__dirname, '..', 'renderer', 'listener.html'));
+    win.on('closed', () => {
+      if (this.win !== win) return;   // окно уже пересоздали — новое не трогаем
+      this.win = null; if (this.state !== 'off') { this.state = 'off'; this.onChange(); }
+    });
+    if (!this.memTimer) this.memTimer = setInterval(() => this.checkMemory(), MEM_CHECK_MS);
     this.onChange();
   }
 
   stop() {
     this.state = 'off';
     this.training = null;
+    clearInterval(this.memTimer); this.memTimer = null;
     if (this.win && !this.win.isDestroyed()) this.win.destroy();
     this.win = null;
+  }
+
+  /** Слушатель разросся — пересоздаём окно (новый процесс, пара секунд без прослушивания).
+   *  Не трогаем, пока идёт команда, учим слово или ждём команду после кодового слова. */
+  checkMemory() {
+    const win = this.win;
+    if (!win || win.isDestroyed() || this.state !== 'listening') return;
+    const now = Date.now();
+    if (this.busy || this.training || this.pinged || this.awaitUntil > now) return;
+    const m = app.getAppMetrics().find(x => x.pid === win.webContents.getOSProcessId());
+    if (!m) return;
+    const mb = Math.round((m.memory.privateBytes || m.memory.workingSetSize) / 1024);   // в КБ; privateBytes есть только в Windows
+    const quiet = now - this.heardAt >= QUIET_MS;
+    if (mb < MEM_LIMIT_MB || (!quiet && mb < MEM_HARD_MB)) return;
+    console.log(`wake: слушатель занял ${mb} МБ — пересоздаю окно`);
+    this.win = null;
+    win.destroy();
+    this.start();
   }
 
   fromListener(e) { return this.win && !this.win.isDestroyed() && e.sender === this.win.webContents; }
@@ -161,7 +192,9 @@ class Wake {
       this.onChange();
     });
     ipcMain.on('wake:partial', (e, text) => {
-      if (!this.fromListener(e) || this.training || this.pinged || this.busy) return;
+      if (!this.fromListener(e)) return;
+      this.heardAt = Date.now();
+      if (this.training || this.pinged || this.busy) return;
       const m = matchWake(text, this.c.word, this.c.variants);
       if (m.hit) { this.pinged = true; this.toast('working', 'Слушаю', 'Говори команду…'); }
     });

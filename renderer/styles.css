@@ -163,6 +163,20 @@ button { font: inherit; color: inherit; }
 }
 .chip b { width: 6px; height: 6px; border-radius: 50%; background: var(--c); }
 .chip.c-ok { --c: var(--done); } .chip.c-wait { --c: #8fa0c8; } .chip.c-login { --c: var(--needs); } .chip.c-error { --c: var(--error); }
+/* находки монитора «Спросить ИИ»: пометка, суть, источник */
+.mon-news { display: flex; flex-direction: column; gap: 5px; margin-top: 7px; }
+.nw { font-size: 12.5px; line-height: 1.4; color: #c4c8d2; overflow-wrap: anywhere; }
+.nw-kind {
+  --k: #8fa0c8;
+  display: inline-block; margin-right: 6px; padding: 0 6px; border-radius: 999px; vertical-align: 1px;
+  font-size: 10px; font-weight: 600; letter-spacing: .4px; text-transform: uppercase; line-height: 15px;
+  color: var(--k); border: 1px solid color-mix(in srgb, var(--k) 40%, transparent);
+}
+.nw-kind.k-rumor { --k: #c9a3ff; }
+.nw-kind.k-official { --k: var(--done); }
+.nw-text { margin-right: 6px; }
+.link.nw-src { padding: 0; font-size: 12px; white-space: nowrap; }
+.nw-date { margin-left: 6px; font-size: 11.5px; color: var(--faint); white-space: nowrap; }
 .mon-meta { margin-top: 6px; font-size: 11.5px; color: var(--faint); }
 .mon-actions { display: flex; align-items: center; gap: 2px; flex: none; margin-top: -3px; }
 .mon-actions .icon-btn { width: 28px; height: 28px; }
@@ -175,7 +189,7 @@ button { font: inherit; color: inherit; }
 .monitors.compact .mon-body { display: flex; align-items: baseline; gap: 8px; }
 .monitors.compact .mon-row1 { display: contents; }
 .monitors.compact .mon-title { font-size: 13px; max-width: 45%; }
-.monitors.compact .mon-sub, .monitors.compact .mon-items, .monitors.compact .mon-meta { display: none; }
+.monitors.compact .mon-sub, .monitors.compact .mon-items, .monitors.compact .mon-news, .monitors.compact .mon-meta { display: none; }
 .monitors.compact .mon-text {
   order: 1; flex: 1; min-width: 0; margin: 0; font-size: 12.5px;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-weight: 400;

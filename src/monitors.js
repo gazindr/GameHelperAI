@@ -4,8 +4,8 @@
 //
 // Типы (cfg.monitors[i].type):
 //   page              — страница сайта: «изменилась» / «появился текст» / «пропал текст»
-//   ai                — вопрос ИИ с поиском в интернете (Claude Code: claude -p, Codex: codex exec --search),
-//                       например «вышла ли новая версия ChatGPT»
+//   ai                — ИИ следит за темой в интернете (Claude Code: claude -p, Codex: codex exec --search),
+//                       например «новая версия ChatGPT»: сообщает всё новое — и официальное, и слухи
 //   yandex-moderation — можно ли отправить черновики Яндекс Игр на модерацию
 const fs = require('fs');
 const path = require('path');
@@ -29,8 +29,11 @@ const LABELS = {
   change: { wait: 'Без изменений', alert: 'Изменилось' },
   appear: { wait: 'Ждём', alert: 'Появилось' },
   disappear: { wait: 'Ждём', alert: 'Пропало' },
-  ai: { wait: 'Ждём', alert: 'Сработало' },
+  ai: { wait: 'Ждём', alert: 'Есть новое' },
 };
+const KNOWN_MAX = 40;  // сколько прошлых находок помнит монитор «Спросить ИИ», чтобы не повторяться
+const PENDING_MAX = 8; // сколько находок ждут «Понятно»
+const NEWS_SHOWN = 5;  // сколько из них на карточке
 const labelsFor = m => m.type === 'ai' ? LABELS.ai : m.type === 'page' ? LABELS[m.mode] || LABELS.change : undefined;
 
 const REASONS = {
@@ -254,6 +257,75 @@ function pickJson(text) {
   return null;
 }
 
+/** Находки из ответа ИИ → [{text, kind, url, date}]: без пустых, ссылки только http(s). */
+function cleanNews(list) {
+  const out = [];
+  for (const n of Array.isArray(list) ? list : []) {
+    // «Слух: …» в начале убираем — неподтверждённое помечает kind
+    let text = cut(n && n.text, 170).replace(/^(слухи?|rumou?rs?)\s*[:—–-]\s*/i, '');
+    if (!text) continue;
+    text = text[0].toUpperCase() + text.slice(1);
+    let url;
+    try {
+      const u = new URL(String(n.url || '').trim());
+      if (/^https?:$/.test(u.protocol) && u.href.length <= 600) url = u.href;
+    } catch {}
+    out.push({ text, kind: n.kind === 'official' || n.kind === 'rumor' ? n.kind : undefined, url, date: cut(n.date, 20) || undefined });
+  }
+  return out;
+}
+
+const normText = s => String(s || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+/** Находка одной строкой: неподтверждённое помечаем словом «Слух». */
+const headline = n => (n.kind === 'rumor' && !/^слух/i.test(n.text) ? 'Слух: ' : '') + n.text;
+
+/**
+ * Задание для ИИ: следить за темой и сообщать всё новое — официальное, новости, слухи и утечки.
+ * known — что уже сообщали (не повторять), prev — итог прошлой проверки.
+ */
+function aiPrompt(m, known, prev) {
+  const day = t => new Date(t).toLocaleDateString('ru-RU');
+  const today = new Date().toLocaleString('ru-RU', { dateStyle: 'long', timeStyle: 'short' });
+  return [
+    'Ты — фоновый монитор в программе GameHelperAI. Человека рядом нет: не задавай вопросов, ничего не меняй',
+    'и не запускай команды — только ищи в интернете.',
+    'Правила про отчёт статуса и команды cgh к тебе не относятся.',
+    `Сейчас: ${today}.`,
+    '',
+    'Тема, за которой следит пользователь:',
+    m.prompt,
+    '',
+    'Пользователю нужно всё новое по этой теме, а не только официальное подтверждение. Вопрос вида «вышло ли X?»',
+    'понимай широко: сообщай обо всём новом про X — и о самом выходе, и о том, что о нём говорят до выхода.',
+    'Ищи:',
+    '- официальные анонсы, релизы, заметки о выпуске;',
+    '- новости и статьи в прессе;',
+    '- слухи, утечки, инсайды, намёки сотрудников, находки в коде, документации и API, обсуждения в X (Twitter), Reddit и на форумах.',
+    'Сделай несколько поисковых запросов разными словами, по-русски и по-английски, в том числе со словами',
+    'rumor, leak, «слухи», «утечка» и с текущим месяцем и годом; открой самые свежие результаты.',
+    'Слухи не нужны только в двух случаях: в теме прямо написано «только официально» или «без слухов», либо задано',
+    'точное условие (цена, число, дата) — тогда сообщай лишь о том, что условие выполнилось.',
+    '',
+    prev ? `Итог прошлой проверки (${new Date(prev.at).toLocaleString('ru-RU')}): ${prev.text}` : 'Это первая проверка.',
+    known.length
+      ? 'Ты уже сообщал пользователю (повторять нельзя, даже если об этом написал другой сайт):\n' +
+        known.map(k => `- ${day(k.at)} · ${k.kind === 'official' ? 'официально' : 'слух'} · ${k.text}`).join('\n') + '\n' +
+        'Новое — это факт, слух или подробность, которых нет в этом списке: другая версия, дата, название, цена,\n' +
+        'новое подтверждение или опровержение. Пересказ уже известного — не новое.\n' +
+        `Бери только то, что появилось после прошлой проверки${prev ? ' (' + day(prev.at) + ')' : ''} или за несколько дней до неё:\n` +
+        'более старое, даже если его нет в списке, уже не новость.'
+      : 'Раньше ты пользователю по этой теме ничего не сообщал. Собери, что актуально прямо сейчас: до 5 самых важных\n' +
+        'свежих новостей и живых слухов, каждое отдельной находкой. Устаревшее и опровергнутое не бери.',
+    '',
+    'Ответь одной строкой JSON, без markdown и пояснений:',
+    '{"news": [{"text": "суть по-русски, до 120 символов, без слова «Слух» в начале", "kind": "official или rumor", "url": "адрес источника", "date": "ГГГГ-ММ-ДД"}], "text": "главное по-русски, до 140 символов"}',
+    'news — только новое, самое важное первым, не больше 5; нового нет — пустой список.',
+    'kind: official — подтверждено первоисточником (сама компания, автор, официальный сайт); rumor — всё остальное: слухи, утечки, инсайды, неподтверждённые сообщения.',
+    'url — страница, которую ты открывал или видел в результатах поиска; не выдумывай адреса. date — когда это появилось; не знаешь — пустая строка.',
+    'text — если новое есть: самое главное из него (неподтверждённое начинай словом «Слух:»); если нового нет: коротко, что известно сейчас.',
+  ].join('\n');
+}
+
 /** Строки нового текста, которых не было в старом, — чтобы показать, что именно изменилось. */
 function newLines(oldText, newText) {
   const old = new Set(String(oldText || '').split('\n').map(l => l.trim()).filter(Boolean));
@@ -345,7 +417,7 @@ class Monitors {
     }
     this.running[id] = false;
     if (!this.find(id)) return; // монитор убрали, пока шла проверка
-    R.writeMonitor(id, { items: undefined, ...result, ...this.meta(m, result.state), checkedAt: Date.now() });
+    R.writeMonitor(id, { items: undefined, news: undefined, alertAt: undefined, ...result, ...this.meta(m, result.state), checkedAt: Date.now() });
     this.schedule(m, m.everyMin * 60000);
   }
 
@@ -461,27 +533,11 @@ class Monitors {
     }
     const name = ENGINE_NAME[eng.id];
     const d = loadData(m.id);
-    const fresh = d.prompt !== m.prompt;
+    const fresh = d.prompt !== m.prompt; // монитор новый или тему поменяли — прошлые находки к ней не относятся
+    const known = !fresh && Array.isArray(d.known) ? d.known : [];       // всё, что уже сообщали
+    const pending = !fresh && Array.isArray(d.pending) ? d.pending : []; // сообщили, но «Понятно» ещё не нажато
     const prev = !fresh && d.last ? d.last : null;
-    const today = new Date().toLocaleString('ru-RU', { dateStyle: 'long', timeStyle: 'short' });
-    const prompt = [
-      'Ты — фоновый монитор в программе GameHelperAI. Человека рядом нет: не задавай вопросов, ничего не меняй',
-      'и не запускай команды — только найди ответ поиском в интернете (открывай свежие официальные источники).',
-      'Правила про отчёт статуса и команды cgh к тебе не относятся.',
-      `Сейчас: ${today}.`,
-      '',
-      'Что проверить:',
-      m.prompt,
-      '',
-      prev
-        ? `Прошлая проверка (${new Date(prev.at).toLocaleString('ru-RU')}): ${prev.alert ? 'сработало' : 'не сработало'} — ${prev.text}` +
-          (prev.value ? `. Ключ: ${prev.value}` : '') + (d.ackedValue ? `. Пользователь уже видел: ${d.ackedValue}` : '')
-        : 'Это первая проверка.',
-      '',
-      'Ответь одной строкой JSON, без markdown и пояснений:',
-      '{"alert": true или false, "text": "главное по-русски, до 140 символов", "value": "короткий ключ найденного, например номер версии"}',
-      'alert=true — только если сработало условие из задачи. Если условие не задано — когда появилось что-то новое по сравнению с прошлой проверкой.',
-    ].join('\n');
+    const prompt = aiPrompt(m, known, prev);
     const r = eng.id === 'codex' ? await this.askCodex(eng.exe, m, prompt) : await this.askClaude(eng.exe, m, prompt);
     if (r.login) {
       this.loginEngine = eng;
@@ -489,13 +545,37 @@ class Monitors {
     }
     if (r.error) return { state: 'error', text: `${name} не ответил: ` + cut(r.error, 140) };
     const ans = pickJson(r.text);
-    if (!ans || typeof ans.alert !== 'boolean') return { state: 'error', text: `${name} ответил не по формату: ` + cut(r.text, 120) };
-    const value = cut(ans.value, 80);
-    const text = cut(ans.text, 160) || (ans.alert ? 'Сработало' : 'Пока ничего нового');
-    const seen = ans.alert && value && d.ackedValue === value && !fresh;
-    saveData(m.id, { prompt: m.prompt, ackedValue: fresh ? undefined : d.ackedValue, last: { at: Date.now(), alert: ans.alert, text, value, engine: eng.id } });
-    if (seen) return { state: 'wait', text: text + ' (уже видел)' };
-    return { state: ans.alert ? 'alert' : 'wait', text };
+    if (!ans || (!Array.isArray(ans.news) && typeof ans.text !== 'string')) {
+      return { state: 'error', text: `${name} ответил не по формату: ` + cut(r.text, 120) };
+    }
+    // ИИ мог повторить уже сказанное слово в слово — такое отсеиваем сами
+    const seen = new Set(known.map(k => normText(k.text)));
+    const now = Date.now();
+    const news = [];
+    for (const n of cleanNews(ans.news)) {
+      const key = normText(n.text);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (news.length < NEWS_SHOWN) news.push({ ...n, at: now });
+    }
+    const summary = cut(ans.text, 160);
+    const data = {
+      prompt: m.prompt, known, pending,
+      alertText: fresh ? undefined : d.alertText, alertAt: fresh ? undefined : d.alertAt,
+      last: { at: now, text: summary || (news[0] ? headline(news[0]) : 'Ничего нового'), found: news.length, engine: eng.id },
+    };
+    if (news.length) {
+      data.known = known.concat(news).slice(-KNOWN_MAX);
+      data.pending = news.concat(pending).slice(0, PENDING_MAX); // свежие сверху
+      // одна находка — она и есть текст карточки; несколько — общая сводка от ИИ
+      data.alertText = data.pending.length === 1 ? headline(news[0]) : summary || headline(news[0]);
+      data.alertAt = now;
+    }
+    saveData(m.id, data);
+    if (data.pending.length) {
+      return { state: 'alert', text: data.alertText || headline(data.pending[0]), news: data.pending.slice(0, NEWS_SHOWN), alertAt: data.alertAt };
+    }
+    return { state: 'wait', text: summary || 'Пока ничего нового' };
   }
 
   /** claude -p только с поиском в интернете, без MCP и пользовательских правил. → {text} | {login} | {error} */
@@ -550,11 +630,13 @@ class Monitors {
     const m = this.find(id);
     if (!m) return;
     const d = loadData(id);
-    if (m.type === 'ai') d.ackedValue = d.last && d.last.value || '(любое)';
+    if (m.type === 'ai') { d.pending = []; d.alertText = undefined; d.alertAt = undefined; }
     else d.acked = true;
     saveData(id, d);
     const rec = R.readJson(path.join(R.MON_DIR, id + '.json')) || {};
-    R.writeMonitor(id, { state: 'wait', text: m.type === 'page' && m.mode === 'change' ? 'Без изменений (последнее изменение видел)' : (rec.text || '') + ' (уже видел)', ...this.meta(m, 'wait') });
+    const seenText = /\(уже видел\)$/.test(rec.text || '') ? rec.text : (rec.text || '') + ' (уже видел)';
+    // находки ИИ (rec.news) остаются на карточке до следующей проверки — чтобы дочитать и открыть источники
+    R.writeMonitor(id, { state: 'wait', text: m.type === 'page' && m.mode === 'change' ? 'Без изменений (последнее изменение видел)' : seenText, ...this.meta(m, 'wait') });
   }
 
   // ───────── модерация Яндекс Игр ─────────
@@ -692,7 +774,7 @@ class Monitors {
       this.checkNow[m.id] = true;
       R.writeMonitor(m.id, { ...this.meta(m, 'checking'), state: 'checking', text: 'Chrome проверит в течение минуты', items: undefined });
     } else {
-      R.writeMonitor(m.id, { ...this.meta(m, 'wait'), state: 'wait', text: 'Первая проверка…', items: undefined, checkedAt: undefined });
+      R.writeMonitor(m.id, { ...this.meta(m, 'wait'), state: 'wait', text: 'Первая проверка…', items: undefined, news: undefined, alertAt: undefined, checkedAt: undefined });
       this.boot(m, true);
     }
     return m;
@@ -707,4 +789,4 @@ class Monitors {
   }
 }
 
-module.exports = { Monitors, loadAll, normalize, parseApps, findClaude, findCodex, findCli, cachedCli, pickJson, newLines };
+module.exports = { Monitors, loadAll, normalize, parseApps, findClaude, findCodex, findCli, cachedCli, pickJson, newLines, cleanNews, aiPrompt };

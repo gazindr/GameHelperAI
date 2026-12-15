@@ -132,6 +132,29 @@ function render() {
 const MON_LABEL = { ok: 'Доступно', wait: 'Ждём', login: 'Нужен вход', alert: 'Внимание', error: 'Ошибка', checking: 'Проверяю…', paused: 'Пауза' };
 let monHtml = '';
 
+// находки монитора «Спросить ИИ»: пометка «слух» / «официально», суть и источник
+const NEWS_KIND = { official: 'официально', rumor: 'слух' };
+const hostOf = u => { try { return new URL(u).hostname.replace(/^www\./, ''); } catch { return ''; } };
+/** «2026-12-07» → «7 дек.»: когда новость появилась, если ИИ это знает. */
+function newsDay(s) {
+  const p = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s || '');
+  if (!p) return '';
+  const d = new Date(+p[1], +p[2] - 1, +p[3]);
+  return isNaN(d) ? '' : d.toLocaleDateString('ru-RU', { day: 'numeric', month: 'short' });
+}
+function newsHtml(m) {
+  const list = m.news || [];
+  if (!list.length) return '';
+  const one = list.length === 1; // одна находка уже целиком в тексте карточки — от неё только пометка и источник
+  return `<div class="mon-news">${list.map((n, i) => `
+    <div class="nw">
+      ${NEWS_KIND[n.kind] ? `<span class="nw-kind k-${n.kind}">${NEWS_KIND[n.kind]}</span>` : ''}
+      ${one ? '' : `<span class="nw-text">${esc(n.text)}</span>`}
+      ${hostOf(n.url) ? `<button class="link nw-src" data-mact="monitor-link" data-i="${i}" title="${esc(n.url)}">${esc(hostOf(n.url))} ↗</button>` : ''}
+      ${newsDay(n.date) ? `<span class="nw-date">${esc(newsDay(n.date))}</span>` : ''}
+    </div>`).join('')}</div>`;
+}
+
 function renderMonitors() {
   const mons = state.monitors || [];
   const html = mons.map(m => {
@@ -151,6 +174,7 @@ function renderMonitors() {
           </div>
           <div class="mon-text">${esc(m.text || '')}</div>
           ${items ? `<div class="mon-items">${items}</div>` : ''}
+          ${newsHtml(m)}
           <div class="mon-meta">
             ${m.via === 'chrome' ? '<span class="via">через Chrome</span> · ' : ''}
             ${m.checkedAt ? `проверено <span data-rel="${m.checkedAt}"></span>` : 'ещё не проверялось'}
@@ -205,6 +229,7 @@ $('monitors').addEventListener('click', e => {
   if (b.dataset.mact === 'monitor-remove' && !confirm('Убрать этот монитор?')) return;
   if (b.dataset.mact === 'chrome-setup') return openChromeSheet();
   if (b.dataset.mact === 'monitor-edit') return openMonSheet(mon.dataset.id);
+  if (b.dataset.mact === 'monitor-link') return cgh.action({ type: 'monitor-link', id: mon.dataset.id, i: Number(b.dataset.i) });
   cgh.action({ type: b.dataset.mact, id: mon.dataset.id });
 });
 
@@ -1369,7 +1394,7 @@ function autoOpenAgents() {
 // ───────── мониторы: список и форма добавления ─────────
 const MT = {
   page: { name: 'Страница сайта', sub: 'изменения или нужный текст на странице' },
-  ai: { name: 'Спросить ИИ', sub: 'ИИ сам ищет ответ на твой вопрос в интернете' },
+  ai: { name: 'Спросить ИИ', sub: 'ИИ следит за темой в интернете: новости, слухи, утечки' },
   'yandex-moderation': { name: 'Модерация Яндекс Игр', sub: 'когда черновик можно отправить' },
 };
 const EVERY = [[5, '5 минут'], [15, '15 минут'], [30, '30 минут'], [60, 'час'], [180, '3 часа'], [360, '6 часов'], [720, '12 часов'], [1440, 'сутки']];
@@ -1449,7 +1474,7 @@ function monFormHtml() {
         или выбери «появится текст». Если на сайт нужно войти, после сохранения нажми «Открыть» на карточке и войди.</div>`;
   } else if (f.type === 'ai') {
     fields = `
-      <label class="mf"><span>Что проверять</span><textarea data-mf="prompt" rows="4" placeholder="Вышла ли новая версия ChatGPT (новее той, что была в прошлый раз)? Сработать, когда OpenAI объявит новую модель.">${esc(f.prompt)}</textarea></label>
+      <label class="mf"><span>За чем следить</span><textarea data-mf="prompt" rows="4" placeholder="Новая версия ChatGPT. (Слухи не нужны — допиши «только официально».)">${esc(f.prompt)}</textarea></label>
       ${aiFieldsHtml(f)}`;
   } else {
     fields = `
@@ -1486,8 +1511,8 @@ function aiFieldsHtml(f) {
     : chosen && !chosen.found ? `<br><b class="warn-text">${esc(who)} на этом компьютере не найден: выбери другой ИИ.</b>` : '';
   return `${engines}
       <div class="mf"><span>Насколько тщательно</span><div class="seg">${depth}</div></div>
-      <div class="hint">${esc(who)} сам ищет ответ в интернете и сравнивает с прошлой проверкой. Каждая проверка тратит ${cost},
-        поэтому не ставь слишком часто. «Быстро» — дешевле всего.${warn}</div>`;
+      <div class="hint">${esc(who)} сам ищет в интернете всё новое по теме — официальные новости, статьи, слухи и утечки — и сообщает
+        только то, о чём ещё не говорил. Каждая проверка тратит ${cost}, поэтому не ставь слишком часто. «Быстро» — дешевле всего.${warn}</div>`;
 }
 
 function formFromConfig(c) {

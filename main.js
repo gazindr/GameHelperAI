@@ -208,7 +208,11 @@ function detectChanges(sessions) {
 
 /** Отложенное сообщение ещё имеет смысл: статус не сменился и «готово» ты не открывал. */
 function telegramStillRelevant(ev) {
-  if (ev.kind === 'monitor') return prevMonitors ? prevMonitors.get(ev.id) === ev.state : true;
+  if (ev.kind === 'monitor') {
+    if (!prevMonitors) return true;
+    const cur = String(prevMonitors.get(ev.id) || '');
+    return ev.sig ? cur === ev.sig : cur.split(':')[0] === ev.state;
+  }
   const cur = prevSessions && prevSessions.get(ev.id);
   if (!cur) return false; // сессию убрали из списка
   if (cur.status !== ev.status || cur.text !== ev.text) return false;
@@ -222,18 +226,26 @@ const MON_TOAST = {
   alert: { status: 'needs', label: 'Внимание' },
 };
 
+// Состояние монитора для сравнения. У «Спросить ИИ» новая находка приходит и тогда, когда прошлую
+// ещё не отметили «Понятно» (alert → alert), — её отличает время находки.
+const monSig = m => m.state + (m.state === 'alert' && m.alertAt ? ':' + m.alertAt : '');
+
 function detectMonitorChanges(list) {
   const next = new Map(prevMonitors || []);
   for (const m of list) {
     if (m.state === 'checking') continue;
     const prev = prevMonitors && prevMonitors.get(m.id);
-    if (prevMonitors && prev !== m.state && MON_TOAST[m.state]) {
+    const sig = monSig(m);
+    if (prevMonitors && prev !== sig && MON_TOAST[m.state]) {
       const t = MON_TOAST[m.state];
       notify({ status: t.status, label: (m.labels && m.labels[m.state]) || t.label, text: m.text, project: m.title, projectKey: 'monitor:' + m.id,
         monitorId: m.id, monitorState: m.state });
-      if (telegram) telegram.notify({ kind: 'monitor', id: m.id, state: m.state, project: m.title + (m.subtitle ? ' · ' + m.subtitle : ''), text: m.text, at: m.checkedAt });
+      if (telegram) {
+        telegram.notify({ kind: 'monitor', id: m.id, state: m.state, sig, project: m.title + (m.subtitle ? ' · ' + m.subtitle : ''), text: m.text, at: m.checkedAt,
+          news: m.state === 'alert' ? m.news : undefined });
+      }
     }
-    next.set(m.id, m.state);
+    next.set(m.id, sig);
   }
   prevMonitors = next;
 }
@@ -806,6 +818,13 @@ ipcMain.handle('action', async (e, a) => {
     case 'monitor-open':
       if (monitors) monitors.openPage(a.id, win);
       break;
+    case 'monitor-link': {
+      // источник находки монитора «Спросить ИИ»: открываем только адрес с его карточки
+      const mon = model && (model.monitors || []).find(x => x.id === a.id);
+      const n = mon && Array.isArray(mon.news) && mon.news[a.i];
+      if (n && /^https?:\/\//.test(n.url || '')) shell.openExternal(n.url);
+      break;
+    }
     case 'monitor-remove': {
       const builtin = monitors && cfg.monitors.some(m => m.id === a.id);
       if (builtin) monitors.removeMonitor(a.id);

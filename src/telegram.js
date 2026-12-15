@@ -20,6 +20,21 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 const esc = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const hhmm = t => new Date(t || Date.now()).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
 
+/** Находки монитора «Спросить ИИ» со ссылками на источники. Одна находка уже есть в тексте — от неё только ссылка. */
+function newsLines(news) {
+  const list = Array.isArray(news) ? news.slice(0, 5) : [];
+  const src = n => {
+    try {
+      const u = new URL(n.url);
+      if (!/^https?:$/.test(u.protocol)) return '';
+      return `<a href="${esc(u.href).replace(/"/g, '&quot;')}">${esc(u.hostname.replace(/^www\./, ''))}</a>`;
+    } catch { return ''; }
+  };
+  if (list.length === 1) return src(list[0]) ? '\n' + src(list[0]) : '';
+  const kind = n => n.kind === 'rumor' ? 'слух: ' : n.kind === 'official' ? 'официально: ' : '';
+  return list.map(n => `\n• ${kind(n)}${esc(n.text)}${src(n) ? ' — ' + src(n) : ''}`).join('');
+}
+
 class Telegram {
   /**
    * @param cfg       общий конфиг программы (раздел cfg.telegram)
@@ -474,7 +489,7 @@ class Telegram {
   format(ev) {
     if (ev.kind === 'monitor') {
       const e = ev.state === 'ok' ? '🟢' : ev.state === 'error' ? '🔴' : '🟠';
-      return `${e} <b>${esc(ev.project)}</b>\n${esc(ev.text)}\n<i>${hhmm(ev.at)}</i>`;
+      return `${e} <b>${esc(ev.project)}</b>\n${esc(ev.text)}${newsLines(ev.news)}\n<i>${hhmm(ev.at)}</i>`;
     }
     const lines = [`${EMOJI[ev.status] || '⚪'} <b>${esc(ev.project)}</b> · ${LABEL[ev.status] || ev.status}`];
     if (ev.text) lines.push(esc(ev.text));
