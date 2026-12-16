@@ -131,7 +131,7 @@ function refresh() {
   else if (model.monitors.some(m => m.state === 'ok') && (model.overall === 'idle' || model.overall === 'working')) model.overall = 'done';
   detectChanges(sessions);
   detectMonitorChanges(model.monitors);
-  if (afterWork) afterWork.tick(false);
+  if (afterWork) afterWork.safeTick(false);
   updateTray();
   if (win && !win.isDestroyed()) win.webContents.send('state', publicState());
 }
@@ -460,7 +460,7 @@ function toastHint(p) {
  */
 async function openFromToast(p) {
   if (p.monitorId === 'afterwork') { // уведомление «компьютер выключится» — нажатие отменяет
-    if (afterWork && afterWork.publicState() && afterWork.publicState().phase === 'countdown') afterWork.cancel();
+    if (afterWork && afterWork.publicState() && afterWork.publicState().phase === 'countdown') afterWork.cancel('отменено нажатием на уведомление');
     return showWindow();
   }
   if (p.sessionId) {
@@ -697,7 +697,7 @@ ipcMain.handle('action', async (e, a) => {
       if (afterWork) afterWork.setMode(a.mode);
       break;
     case 'afterwork-cancel':
-      if (afterWork) afterWork.cancel();
+      if (afterWork) afterWork.cancel('отменено в окне программы');
       break;
     case 'remove-session': {
       const s = model && model.projects.flatMap(p => p.sessions).find(x => x.id === a.id);
