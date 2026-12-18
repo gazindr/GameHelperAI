@@ -1479,8 +1479,8 @@ function monFormHtml() {
   } else {
     fields = `
       <label class="mf"><span>Игра</span><input data-mf="subtitle" value="${esc(f.subtitle)}" placeholder="как подписать карточку"></label>
-      <label class="mf"><span>Черновики: по одному в строке, номер или ссылка, потом подпись</span><textarea data-mf="apps" rows="3" placeholder="658412 мой-аккаунт&#10;https://games.yandex.ru/console/application/659117 второй-аккаунт" spellcheck="false">${esc(f.apps)}</textarea></label>
-      <div class="hint">Номер черновика — число в адресе его страницы в консоли Яндекс Игр. После сохранения нажми на карточке «Войти» или «Через Chrome».</div>`;
+      <label class="mf"><span>Черновики: по одному в строке, номер или ссылка, потом подпись</span><textarea data-mf="apps" rows="3" placeholder="658412 мой-аккаунт&#10;https://games.yandex.ru/console/games/659117 вторая-организация" spellcheck="false">${esc(f.apps)}</textarea></label>
+      <div class="hint">Номер — ID игры в консоли Яндекс Игр (число в адресе её страницы). Организацию программа найдёт сама. После сохранения нажми на карточке «Войти» или «Через Chrome».</div>`;
   }
   return `
     <div class="mt-list">${types}</div>

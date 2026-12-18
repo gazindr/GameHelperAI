@@ -36,6 +36,57 @@ const PENDING_MAX = 8; // сколько находок ждут «Понятн�
 const NEWS_SHOWN = 5;  // сколько из них на карточке
 const labelsFor = m => m.type === 'ai' ? LABELS.ai : m.type === 'page' ? LABELS[m.mode] || LABELS.change : undefined;
 
+// Черновики в консоли Яндекс Игр (с декабря 2026): session → epoch (заголовок X-Console-Session),
+// у каждой организации свой contextKey (bootstrap?organization=…), её список игр и черновик
+// games/<id>/draft; можно ли отправить — moderation.submit.availability. Только чтение.
+// Выполняется на странице консоли; та же логика — yaDrafts в chrome-extension/background.js.
+const YA_DRAFTS = `async (ids) => {
+  const api = async (path, params, epoch) => {
+    const u = new URL('/console/api/' + path, location.origin);
+    for (const [k, v] of Object.entries(params || {})) u.searchParams.set(k, v);
+    const headers = { accept: 'application/json' };
+    if (epoch) headers['X-Console-Session'] = epoch;
+    const r = await fetch(u, { credentials: 'include', cache: 'no-store', headers });
+    const json = (r.headers.get('content-type') || '').includes('json') ? await r.json().catch(() => null) : null;
+    return { status: r.status, json, login: (r.redirected && /passport\\.yandex/.test(r.url)) || (r.ok && !json) };
+  };
+  const all = (x) => ids.map(id => ({ id, ...x }));
+  const s = await api('session', { lang: 'ru' });
+  const sess = s.json && (s.json.data || s.json);
+  if (s.login || (sess && /^(anonymous|expired)$/.test(sess.state))) return all({ http: 401 });
+  if (!sess || sess.state !== 'authenticated' || !sess.epoch) return all({ http: s.status === 200 ? 403 : s.status });
+  const epoch = sess.epoch;
+  const b = await api('bootstrap', { lang: 'ru' }, epoch);
+  const orgs = b.json && Array.isArray(b.json.organizations) ? b.json.organizations : null;
+  if (!orgs) return all({ http: b.status === 200 ? 502 : b.status });
+  const left = new Set(ids.map(String));
+  const found = {};
+  for (const org of orgs) {
+    if (!left.size) break;
+    const bo = await api('bootstrap', { lang: 'ru', organization: org.id }, epoch);
+    const ctx = bo.json && bo.json.contextKey;
+    if (!ctx) continue;
+    const g = await api('games', { lang: 'ru', context: ctx, organization: org.id }, epoch);
+    for (const game of (g.json && Array.isArray(g.json.games) ? g.json.games : [])) {
+      const id = String(game.id);
+      if (!left.has(id)) continue;
+      left.delete(id);
+      const d = await api('games/' + id + '/draft', { lang: 'ru', context: ctx, organization: org.id }, epoch);
+      if (d.status !== 200 || !d.json) { found[id] = { http: d.status }; continue; }
+      const m = d.json.moderation || {};
+      const av = (m.submit && m.submit.availability) || {};
+      found[id] = {
+        enabled: av.enabled === true,
+        reason: String(av.reason || (m.gate && m.gate.description) || m.statusLabel || ''),
+        status: String(m.statusLabel || ''),
+        org: String(org.name || ''),
+      };
+    }
+  }
+  return ids.map(id => ({ id, ...(found[String(id)] || { http: 404 }) }));
+}`;
+
+// ответы старого API (расширение до 1.6.0): код причины → текст
 const REASONS = {
   'ERROR.APP.MODERATION_SUBMISSIONS_LIMITED': 'лимит отправок',
 };
@@ -83,9 +134,9 @@ function parseApps(text) {
     const l = line.trim();
     if (!l) continue;
     const tokens = l.split(/\s+/);
-    const k = tokens.findIndex(t => /application\/\d+/.test(t) || /^\d{3,}$/.test(t));
+    const k = tokens.findIndex(t => /(?:application|games)\/\d+/.test(t) || /^\d{3,}$/.test(t));
     if (k < 0) throw new Error(`Не понял строку «${cut(l, 40)}»: нужен номер черновика или ссылка на него`);
-    const id = Number((tokens[k].match(/application\/(\d+)/) || [])[1] || tokens[k]);
+    const id = Number((tokens[k].match(/(?:application|games)\/(\d+)/) || [])[1] || tokens[k]);
     const label = tokens.filter((_, j) => j !== k).join(' ').replace(/^[—–:-]+\s*/, '');
     out.push({ id, account: cut(label, 40) || String(id) });
   }
@@ -648,14 +699,8 @@ class Monitors {
       const url = w.webContents.getURL();
       if (/passport\.yandex|\/auth/i.test(url)) return { state: 'login', text: 'Нужно войти в Яндекс — нажми «Войти»', items: [] };
       const ids = JSON.stringify(m.apps.map(a => a.id));
-      const code = `(async () => { const out = []; for (const id of ${ids}) { try {
-          const r = await fetch('/console/api/application/' + id, { credentials: 'include' });
-          if (!r.ok) { out.push({ id, http: r.status }); continue; }
-          const a = (await r.json()).data || {};
-          out.push({ id, block: a.moderation_submission_block_reason == null ? null : String(a.moderation_submission_block_reason),
-                     contracts: a.can_send_to_moderation_by_contracts });
-        } catch (e) { out.push({ id, err: String(e) }); } } return out; })()`;
-      const res = await withTimeout(w.webContents.executeJavaScript(code, true), 30000, 'API');
+      const code = `(${YA_DRAFTS})(${ids}).catch(e => ${ids}.map(id => ({ id, err: String(e) })))`;
+      const res = await withTimeout(w.webContents.executeJavaScript(code, true), 60000, 'API');
       return this.evaluate(m, res);
     } finally {
       if (!w.isDestroyed()) w.destroy();
@@ -666,8 +711,14 @@ class Monitors {
   evaluate(m, res) {
     const items = res.map(r => {
       const acc = (m.apps.find(a => a.id === r.id) || {}).account || String(r.id);
+      if (r.http === 404) return { label: acc, state: 'error', text: 'нет ни в одной организации' };
       if (r.http) return { label: acc, state: r.http === 401 || r.http === 403 ? 'login' : 'error', text: 'HTTP ' + r.http };
       if (r.err) return { label: acc, state: 'error', text: 'ошибка' };
+      if (typeof r.enabled === 'boolean') { // новая консоль: причину она пишет сама
+        if (r.enabled) return { label: acc, state: 'ok', text: 'можно отправлять' };
+        const why = String(r.reason || r.status || 'отправка недоступна').trim().replace(/\.$/, '');
+        return { label: acc, state: 'wait', text: why.charAt(0).toLowerCase() + why.slice(1) };
+      }
       if (!r.block && r.contracts === true) return { label: acc, state: 'ok', text: 'можно отправлять' };
       return { label: acc, state: 'wait', text: r.block ? reasonText(r.block) : 'договор не подписан', reason: r.block };
     });

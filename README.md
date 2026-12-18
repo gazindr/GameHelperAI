@@ -53,8 +53,10 @@ Claude Code ──хуки──▶ reporter/cgh.js ──▶ ~/.claude-game-hel
     «Насколько тщательно»: Claude — Haiku / Sonnet / Opus, Codex — рассуждения low / medium / high.
     Если ИИ не вошёл в аккаунт, кнопка «Войти» откроет терминал с `claude auth login` или `codex login`.
     Тратит лимиты подписки.
-  * **Модерация Яндекс Игр** — по номерам черновиков спрашивает `/console/api/application/<id>` в своём окне
-    Яндекса или через расширение в Chrome.
+  * **Модерация Яндекс Игр** — по ID игр смотрит черновик в консоли (`/console/api/session` → заголовок
+    `X-Console-Session`, у каждой организации свой `contextKey` из `bootstrap?organization=…`, игра ищется
+    в списках `games`, статус — `games/<id>/draft` → `moderation.submit.availability`) в своём окне
+    Яндекса или через расширение в Chrome. Только чтение.
 
   Сработавший монитор становится оранжевым и шлёт уведомление (и в Telegram). «Понятно» (или клик по
   уведомлению) возвращает его в «ждём», пока не случится что-то новое. Настройки лежат в `config.json`

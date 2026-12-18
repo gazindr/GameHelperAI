@@ -1,7 +1,7 @@
 // GameHelperAI — мост в Chrome.
 // Раз в минуту спрашивает у программы (127.0.0.1), какие проверки пора сделать, выполняет их
 // под входом пользователя в Chrome и отправляет результат обратно. Сам по себе ничего не меняет
-// на сайтах: читает /console/api/application/<id> и проверяет, есть ли вход в кабинет площадки
+// на сайтах: читает черновики в консоли Яндекс Игр (games/<id>/draft) и проверяет, есть ли вход в кабинет площадки
 // (открывает его в свёрнутом окне, смотрит, куда перенаправило, и закрывает). Единственное
 // изменение — загрузка билда в консоль Яндекс Игр (черновик или A/B-тест), когда её поставил
 // пользователь через программу (задача yandex-api); на модерацию мост ничего не отправляет.
@@ -38,28 +38,62 @@ async function app(path, body) {
   return r.json();
 }
 
-async function checkYandex(task) {
-  const results = [];
-  for (const id of task.apps) {
-    try {
-      const r = await fetch('https://games.yandex.ru/console/api/application/' + id, { credentials: 'include' });
-      const type = r.headers.get('content-type') || '';
-      if ((r.redirected && /passport\.yandex/.test(r.url)) || (r.ok && !type.includes('json'))) {
-        results.push({ id, http: 401 });
-        continue;
-      }
-      if (!r.ok) { results.push({ id, http: r.status }); continue; }
-      const a = (await r.json()).data || {};
-      results.push({
-        id,
-        block: a.moderation_submission_block_reason == null ? null : String(a.moderation_submission_block_reason),
-        contracts: a.can_send_to_moderation_by_contracts,
-      });
-    } catch (e) {
-      results.push({ id, err: String(e) });
+// Консоль Яндекс Игр (с декабря 2026): сначала session → epoch (заголовок X-Console-Session),
+// потом у каждой организации свой contextKey (bootstrap?organization=…), список игр и черновик
+// games/<id>/draft. Можно ли отправить — moderation.submit.availability. Только чтение.
+// Та же логика есть в src/monitors.js (YA_DRAFTS) для проверки из окна программы.
+async function yaDrafts(ids) {
+  const api = async (path, params, epoch) => {
+    const u = new URL('https://games.yandex.ru/console/api/' + path);
+    for (const [k, v] of Object.entries(params || {})) u.searchParams.set(k, v);
+    const headers = { accept: 'application/json' };
+    if (epoch) headers['X-Console-Session'] = epoch;
+    const r = await fetch(u, { credentials: 'include', cache: 'no-store', headers });
+    const json = (r.headers.get('content-type') || '').includes('json') ? await r.json().catch(() => null) : null;
+    return { status: r.status, json, login: (r.redirected && /passport\.yandex/.test(r.url)) || (r.ok && !json) };
+  };
+  const all = (x) => ids.map(id => ({ id, ...x }));
+  const s = await api('session', { lang: 'ru' });
+  const sess = s.json && (s.json.data || s.json);
+  if (s.login || (sess && /^(anonymous|expired)$/.test(sess.state))) return all({ http: 401 });
+  if (!sess || sess.state !== 'authenticated' || !sess.epoch) return all({ http: s.status === 200 ? 403 : s.status });
+  const epoch = sess.epoch;
+  const b = await api('bootstrap', { lang: 'ru' }, epoch);
+  const orgs = b.json && Array.isArray(b.json.organizations) ? b.json.organizations : null;
+  if (!orgs) return all({ http: b.status === 200 ? 502 : b.status });
+  const left = new Set(ids.map(String));
+  const found = {};
+  for (const org of orgs) {
+    if (!left.size) break;
+    const bo = await api('bootstrap', { lang: 'ru', organization: org.id }, epoch);
+    const ctx = bo.json && bo.json.contextKey;
+    if (!ctx) continue;
+    const g = await api('games', { lang: 'ru', context: ctx, organization: org.id }, epoch);
+    for (const game of (g.json && Array.isArray(g.json.games) ? g.json.games : [])) {
+      const id = String(game.id);
+      if (!left.has(id)) continue;
+      left.delete(id);
+      const d = await api(`games/${id}/draft`, { lang: 'ru', context: ctx, organization: org.id }, epoch);
+      if (d.status !== 200 || !d.json) { found[id] = { http: d.status }; continue; }
+      const m = d.json.moderation || {};
+      const av = (m.submit && m.submit.availability) || {};
+      found[id] = {
+        enabled: av.enabled === true,
+        reason: String(av.reason || (m.gate && m.gate.description) || m.statusLabel || ''),
+        status: String(m.statusLabel || ''),
+        org: String(org.name || ''),
+      };
     }
   }
-  return results;
+  return ids.map(id => ({ id, ...(found[String(id)] || { http: 404 }) }));
+}
+
+async function checkYandex(task) {
+  try {
+    return await yaDrafts(task.apps);
+  } catch (e) {
+    return task.apps.map(id => ({ id, err: String(e) }));
+  }
 }
 
 // ───────── загрузка билда в консоль Яндекс Игр ─────────
