@@ -79,6 +79,7 @@ class Presence {
     this.otherSites = new Map(); // нерабочие сайты, где ты сидел сегодня, → секунды (только в памяти, для «сделать рабочим»)
     this.site = '';             // рабочий сайт, который сейчас на экране
     this.lastWorkAt = Date.now(); // при запуске считаем, что ты рядом (только что включил компьютер или программу)
+    this.inputAt = 0;             // когда последний раз реально трогал рабочее окно (без допущения при запуске)
     this.lastApp = '';
     this.fg = '';                 // что сейчас на переднем плане
     this.lastLineAt = 0;
@@ -146,7 +147,7 @@ class Presence {
     this.fg = name || proc;
     this.site = site;
     // ввод был с прошлого опроса, и окно — рабочее
-    if (name && idleMs < POLL_MS + 1500) { this.lastWorkAt = now; this.lastApp = name; }
+    if (name && idleMs < POLL_MS + 1500) { this.lastWorkAt = now; this.inputAt = now - idleMs; this.lastApp = name; }
     // время работы: сколько прошло с прошлого опроса (не больше двух интервалов — компьютер мог спать)
     const dt = this.lastTickAt ? Math.min(now - this.lastTickAt, POLL_MS * 2) : 0;
     this.lastTickAt = now;
@@ -227,6 +228,14 @@ class Presence {
       try { return powerMonitor.getSystemIdleState(sec) !== 'active'; } catch { return false; }
     }
     return Date.now() - this.lastWorkAt >= sec * 1000;
+  }
+
+  /** После момента t ты работал (мышь или клавиатура в рабочем окне) — значит, видел, что пришло. */
+  workedSince(t) {
+    if (!this.live()) {
+      try { return powerMonitor.getSystemIdleTime() * 1000 < Date.now() - t; } catch { return false; }
+    }
+    return this.inputAt > t;
   }
 
   publicState() {

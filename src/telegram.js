@@ -13,6 +13,7 @@ const DEFAULT_PREFS = { done: true, needs: true, monitors: true, awayOnly: false
 const MSG_MAP_MAX = 400; // сколько последних сообщений бота помнить «это про такую-то сессию»
 const AWAY_SEC = 300;                    // «отошёл» = 5 минут без мыши и клавиатуры
 const DEFER_MAX_MS = 24 * 3600 * 1000;   // отложенное старше суток уже не шлём
+const SEEN_GRACE_MS = 3000;              // ввод в первые секунды после события — ещё «до него» (печатал, когда пришло)
 const EMOJI = { needs: '🟠', done: '🟢', working: '🔵', error: '🔴', idle: '⚪' };
 const LABEL = { needs: 'нужно твоё действие', done: 'готово', working: 'в работе', error: 'ошибка', idle: 'ожидает' };
 
@@ -460,17 +461,29 @@ class Telegram {
     this.deferTimer = setInterval(() => this.flushDeferred(false), 20000);
   }
 
-  /** Отправить отложенное, если ты отошёл (или force). Неактуальное молча выбрасываем. */
+  /** После события ты поработал в Unity / Claude / Codex / программе — значит, был у компьютера и видел его. */
+  workedSince(t) {
+    const after = (t || 0) + SEEN_GRACE_MS;
+    if (this.presence) return this.presence.workedSince(after);
+    try { return powerMonitor.getSystemIdleTime() * 1000 < Date.now() - after; } catch { return false; }
+  }
+
+  /**
+   * Отправить отложенное, если ты отошёл (или force). Неактуальное молча выбрасываем:
+   * сообщение уходит, только если с момента события ты ни разу не работал и не работаешь уже 5 минут.
+   */
   flushDeferred(force) {
     if (!this.deferred.size) { clearInterval(this.deferTimer); this.deferTimer = null; return; }
-    if (!force && this.prefs.awayOnly && this.isActive()) {
-      // пока ждём — чистим то, что уже потеряло смысл (ты сам открыл проект, статус сменился)
+    if (!force) {
       let changed = false;
       for (const [k, ev] of this.deferred) {
-        if (Date.now() - ev.deferredAt > DEFER_MAX_MS || !this.safeRelevant(ev)) { this.deferred.delete(k); changed = true; }
+        if (Date.now() - ev.deferredAt > DEFER_MAX_MS || !this.safeRelevant(ev) || this.workedSince(ev.deferredAt)) {
+          this.deferred.delete(k); changed = true;
+        }
       }
       if (changed) { this.saveDeferred(); this.onChange(); }
-      return;
+      if (!this.deferred.size) { clearInterval(this.deferTimer); this.deferTimer = null; return; }
+      if (this.prefs.awayOnly && this.isActive()) return;
     }
     const list = [...this.deferred.values()];
     this.deferred.clear();
